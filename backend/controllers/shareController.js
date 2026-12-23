@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
+import mongoose from "mongoose";
 import Share from "../models/Share.js";
 import File from "../models/File.js";
 import Folder from "../models/Folder.js";
@@ -8,6 +9,25 @@ import { generatePresignedDownloadUrl } from "../services/r2StorageService.js";
 import { logActivity } from "../utils/activityLogger.js";
 import { AppError } from "../utils/appError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+
+const VIEW_ONLY_URL_EXPIRES_IN = 15 * 60; // seconds
+
+/**
+ * File fields that are safe to show to anyone holding a share link
+ */
+const toPublicFile = (file) => ({
+  id: file._id.toString(),
+  name: file.name,
+  mime_type: file.mime_type,
+  size: file.size,
+  created_at: file.created_at,
+});
+
+/**
+ * Types the shared page can display inline
+ */
+const isPreviewable = (mime = "") =>
+  /^(image|video|audio)\//.test(mime) || mime === "application/pdf";
 
 /**
  * @desc    Get all active share links created by current user
@@ -283,16 +303,22 @@ export const accessSharedResource = asyncHandler(async (req, res, next) => {
     }
 
     // Generate secure temporary presigned URL from Cloudflare R2
-    const previewUrl = await generatePresignedDownloadUrl({
-      key: file.storage_key,
-      fileName: file.name,
-      isDownload: false,
-    });
+    // View-only links get a short-lived URL, and only for types the page can preview
+    const isViewOnly = share.permission !== "download";
+    const previewUrl =
+      isViewOnly && !isPreviewable(file.mime_type)
+        ? null
+        : await generatePresignedDownloadUrl({
+            key: file.storage_key,
+            fileName: file.name,
+            isDownload: false,
+            ...(isViewOnly && { expiresIn: VIEW_ONLY_URL_EXPIRES_IN }),
+          });
 
     return res.status(200).json({
       success: true,
       share: share.toJSON(),
-      file,
+      file: toPublicFile(file),
       preview_url: previewUrl,
       url: previewUrl,
       resource_type: "file",
@@ -311,8 +337,8 @@ export const accessSharedResource = asyncHandler(async (req, res, next) => {
     return res.status(200).json({
       success: true,
       share: share.toJSON(),
-      folder,
-      files,
+      folder: { id: folder._id.toString(), name: folder.name },
+      files: files.map(toPublicFile),
       resource_type: "folder",
       permission: share.permission,
       owner,
@@ -370,11 +396,24 @@ export const downloadSharedResource = asyncHandler(async (req, res, next) => {
     }
   }
 
-  if (share.resource_type !== "file") {
-    return next(new AppError("Direct download endpoint only supports single file shares", 400));
+  // For folder shares, the file must be directly inside the shared folder
+  const fileQuery = { owner_id: share.owner_id, is_trashed: false };
+  if (share.resource_type === "file") {
+    fileQuery._id = share.resource_id;
+  } else {
+    const fileId = req.body?.file_id || req.query?.file_id;
+    if (typeof fileId !== "string" || !mongoose.isValidObjectId(fileId)) {
+      return next(new AppError("A valid file_id is required to download from a shared folder", 400));
+    }
+    const folder = await Folder.exists({ _id: share.resource_id, is_trashed: false });
+    if (!folder) {
+      return next(new AppError("Shared folder no longer exists or has been moved to trash", 404));
+    }
+    fileQuery._id = fileId;
+    fileQuery.folder_id = share.resource_id;
   }
 
-  const file = await File.findOne({ _id: share.resource_id, is_trashed: false });
+  const file = await File.findOne(fileQuery);
   if (!file) {
     return next(new AppError("File no longer exists or in trash", 404));
   }

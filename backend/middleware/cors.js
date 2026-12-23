@@ -3,7 +3,7 @@ import { env } from "../config/env.js";
 
 // Parse allowed origins from comma-separated string or array
 const allowedOrigins = env.CLIENT_URL.split(",")
-  .map((origin) => origin.trim())
+  .map((origin) => origin.trim().replace(/\/+$/, ""))
   .filter(Boolean);
 
 /**
@@ -14,13 +14,9 @@ export const corsOptions = {
     // Allow requests with no origin (e.g. mobile apps, curl, Postman, server-to-server)
     if (!origin) return callback(null, true);
 
-    // Allow explicitly specified origins or wildcard
-    if (allowedOrigins.includes(origin) || allowedOrigins.includes("*")) {
-      return callback(null, true);
-    }
-
-    // In production, allow all Vercel deployments (production domain and preview branches)
-    if (env.isProduction && (origin.endsWith(".vercel.app") || origin.includes("vercel.app"))) {
+    // Only exact origins from CLIENT_URL are allowed: responses carry login cookies,
+    // so a wildcard or partial match would let other sites act as the user.
+    if (allowedOrigins.includes(origin)) {
       return callback(null, true);
     }
 

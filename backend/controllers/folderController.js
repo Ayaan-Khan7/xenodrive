@@ -1,8 +1,8 @@
 import mongoose from "mongoose";
 import Folder from "../models/Folder.js";
 import File from "../models/File.js";
-import User from "../models/User.js";
-import { deleteObjectsFromR2 } from "../services/r2StorageService.js";
+import FileVersion from "../models/FileVersion.js";
+import { releaseStorageKeys, recalculateStorageUsed } from "../services/storageUsageService.js";
 import { logActivity } from "../utils/activityLogger.js";
 import { AppError } from "../utils/appError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
@@ -366,43 +366,16 @@ export const permanentDeleteFolder = asyncHandler(async (req, res, next) => {
     folder_id: { $in: allFolderIds },
   });
 
-  // Delete all files from Cloudflare R2 (preserving keys referenced by other active files)
-  const fileIdsToDelete = filesToDelete.map((f) => f._id);
-  const storageKeys = filesToDelete.map((f) => f.storage_key).filter(Boolean);
+  // Remove the records first, then any stored objects nothing else refers to
+  const fileIds = filesToDelete.map((f) => f._id);
+  const versions = await FileVersion.find({ file_id: { $in: fileIds } }).select("storage_key").lean();
 
-  const remainingFilesWithKeys = await File.find({
-    _id: { $nin: fileIdsToDelete },
-    storage_key: { $in: storageKeys },
-  }).select("storage_key");
-  const preservedKeys = new Set(remainingFilesWithKeys.map((f) => f.storage_key));
-  const uniqueKeysToDelete = storageKeys.filter((k) => !preservedKeys.has(k));
-
-  if (uniqueKeysToDelete.length > 0) {
-    await deleteObjectsFromR2(uniqueKeysToDelete);
-  }
-
-  // Recalculate user storage consumption accurately
-  await File.deleteMany({ _id: { $in: fileIdsToDelete } });
+  await FileVersion.deleteMany({ file_id: { $in: fileIds } });
+  await File.deleteMany({ _id: { $in: fileIds } });
   await Folder.deleteMany({ _id: { $in: allFolderIds } });
 
-  const remainingUserFiles = await File.find({
-    owner_id: req.user._id,
-    is_trashed: false,
-  });
-  const seenUserKeys = new Set();
-  let newStorageUsed = 0;
-  for (const f of remainingUserFiles) {
-    if (!seenUserKeys.has(f.storage_key)) {
-      seenUserKeys.add(f.storage_key);
-      newStorageUsed += f.size || 0;
-    }
-  }
-
-  const user = await User.findById(req.user._id);
-  if (user) {
-    user.storage_used = newStorageUsed;
-    await user.save();
-  }
+  await releaseStorageKeys([...filesToDelete, ...versions].map((item) => item.storage_key));
+  await recalculateStorageUsed(req.user._id);
 
   await logActivity({
     userId: req.user._id,
@@ -413,7 +386,7 @@ export const permanentDeleteFolder = asyncHandler(async (req, res, next) => {
   });
 
   logger.info(
-    `Permanently deleted folder ${folder.name} (${allFolderIds.length} folders, ${filesToDelete.length} files, freed ${totalFreedBytes} bytes)`
+    `Permanently deleted folder ${folder.name} (${allFolderIds.length} folders, ${filesToDelete.length} files)`
   );
 
   return res.status(200).json({

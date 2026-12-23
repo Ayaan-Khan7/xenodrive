@@ -1,0 +1,267 @@
+import assert from "assert/strict";
+import crypto from "crypto";
+import "./server.js";
+import { env } from "./config/env.js";
+import User from "./models/User.js";
+import File from "./models/File.js";
+import FileVersion from "./models/FileVersion.js";
+import Folder from "./models/Folder.js";
+import Share from "./models/Share.js";
+import ActivityLog from "./models/ActivityLog.js";
+
+const BASE = `http://127.0.0.1:${env.PORT}`;
+const ORIGIN = env.CLIENT_URL.split(",")[0].trim();
+let token;
+let userId;
+let failures = 0;
+
+const call = async (path, method = "GET", body, headers = {}) => {
+  const res = await fetch(BASE + path, {
+    method,
+    headers: {
+      ...(token && { Authorization: `Bearer ${token}` }),
+      ...(body && { "Content-Type": "application/json" }),
+      ...headers,
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let parsed = text;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Not JSON
+  }
+  return { status: res.status, body: parsed, headers: res.headers };
+};
+
+const check = async (name, fn) => {
+  try {
+    await fn();
+    console.log(`   --> PASS: ${name}`);
+  } catch (err) {
+    failures += 1;
+    console.error(`   --> FAIL: ${name}: ${err.message.split("\n").slice(0, 4).join(" ")}`);
+  }
+};
+
+const putObject = (url, content) => fetch(url, { method: "PUT", body: content });
+
+const upload = async (name, content, { folder = null, mime = "text/plain" } = {}) => {
+  const meta = {
+    name,
+    size: Buffer.byteLength(content),
+    mime_type: mime,
+    folder_id: folder,
+    checksum_sha256: crypto.createHash("sha256").update(content).digest("hex"),
+  };
+  const { body } = await call("/api/files/request-upload-url", "POST", meta);
+  assert.equal((await putObject(body.data.uploadUrl, content)).status, 200);
+  const confirmed = await call("/api/files/confirm-upload", "POST", {
+    ...meta,
+    storage_key: body.data.storage_key,
+  });
+  assert.equal(confirmed.status, 201);
+  return { ...confirmed.body.file, meta };
+};
+
+const uploadVersion = async (fileId, content) => {
+  const size = Buffer.byteLength(content);
+  const { body } = await call(`/api/files/${fileId}/versions/request-upload-url`, "POST", { size });
+  assert.equal((await putObject(body.data.uploadUrl, content)).status, 200);
+  return call(`/api/files/${fileId}/versions/confirm-upload`, "POST", {
+    size,
+    storage_key: body.data.storage_key,
+  });
+};
+
+const readFile = async (fileId, version = "current") => {
+  const { body } = await call(`/api/files/${fileId}/versions/${version}/download`);
+  const res = await fetch(body.download_url);
+  return res.status === 200 ? res.text() : `HTTP ${res.status}`;
+};
+
+const storageUsed = async () => (await User.findById(userId)).storage_used;
+
+const createFolder = async (name, parent = null) =>
+  (await call("/api/folders", "POST", { name, parent_id: parent })).body.folder;
+
+const share = async (id, type, options = {}) =>
+  (await call("/api/shares", "POST", { resource_id: id, resource_type: type, ...options })).body.share;
+
+const run = async () => {
+  console.log("\nRUNNING SECURITY & BUG REGRESSION TESTS\n");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+
+  const registered = await call("/api/auth/register", "POST", {
+    name: "Regression User",
+    email: `regression_${Date.now()}@example.com`,
+    password: "Password123!",
+  });
+  token = registered.body.token;
+  userId = registered.body.user.id;
+
+  await check("only configured origins are allowed", async () => {
+    const allowed = await call("/api/health", "GET", null, { Origin: ORIGIN });
+    assert.equal(allowed.headers.get("access-control-allow-origin"), ORIGIN);
+    for (const origin of ["https://other-site.vercel.app", "https://vercel.app.evil.com"]) {
+      const res = await call("/api/health", "GET", null, { Origin: origin });
+      assert.equal(res.status, 403);
+      assert.equal(res.headers.get("access-control-allow-origin"), null);
+    }
+  });
+
+  const requestUrl = async (size) =>
+    (
+      await call("/api/files/request-upload-url", "POST", {
+        name: "x.txt",
+        size,
+        mime_type: "text/plain",
+      })
+    ).body.data.uploadUrl;
+
+  await check("local storage rejects unsigned, altered, oversized and reused upload URLs", async () => {
+    const unsigned = `${BASE}/api/files/storage/upload?key=users/regression/unsigned.txt`;
+    assert.equal((await putObject(unsigned, "hello")).status, 403);
+
+    const altered = new URL(await requestUrl(5));
+    altered.searchParams.set("size", "5000");
+    assert.equal((await putObject(altered, "hello")).status, 403);
+
+    assert.equal((await putObject(await requestUrl(5), "more than five bytes")).status, 413);
+
+    const url = await requestUrl(5);
+    assert.equal((await putObject(url, "hello")).status, 200);
+    assert.equal((await putObject(url, "again")).status, 409);
+  });
+
+  const folder = await createFolder("Shared");
+  const subfolder = await createFolder("Nested", folder.id);
+  const rootFile = await upload("report(1).txt", "quarterly numbers");
+  const inFolder = await upload("inside.txt", "inside folder", { folder: folder.id });
+  await upload("report(2).zip", "zip bytes", { mime: "application/zip" });
+
+  await check("root listing contains only root items", async () => {
+    const files = (await call("/api/files?folder_id=null")).body.files.map((f) => f.id);
+    assert.ok(files.includes(rootFile.id) && !files.includes(inFolder.id));
+    const folders = (await call("/api/folders?parent_id=null")).body.folders.map((f) => f.id);
+    assert.ok(folders.includes(folder.id) && !folders.includes(subfolder.id));
+  });
+
+  await check("search is literal and combines with the type filter", async () => {
+    const literal = await call(`/api/files?search=${encodeURIComponent("report(")}`);
+    assert.equal(literal.status, 200);
+    assert.equal(literal.body.files.length, 2);
+    const archives = await call(`/api/files?search=${encodeURIComponent("report(")}&type=archives`);
+    assert.deepEqual(archives.body.files.map((f) => f.name), ["report(2).zip"]);
+    assert.equal((await call("/api/files?search=nomatch&type=documents")).body.files.length, 0);
+  });
+
+  await check("view-only links expose no file URL for non-previewable types", async () => {
+    const link = await share(rootFile.id, "file", { permission: "view" });
+    const { body } = await call(`/api/shares/access/${link.token}`);
+    assert.equal(body.preview_url, null);
+    for (const field of ["storage_key", "extracted_text", "checksum_sha256"]) {
+      assert.ok(!(field in body.file), `${field} is exposed`);
+    }
+    assert.equal((await call(`/api/shares/access/${link.token}/download`)).status, 403);
+  });
+
+  await check("view-only links still preview images", async () => {
+    const image = await upload("pic.png", "image bytes", { mime: "image/png" });
+    const link = await share(image.id, "file", { permission: "view" });
+    const { body } = await call(`/api/shares/access/${link.token}`);
+    assert.equal(await (await fetch(body.preview_url)).text(), "image bytes");
+  });
+
+  await check("shared folder downloads work only for files in that folder", async () => {
+    const link = await share(folder.id, "folder");
+    const path = `/api/shares/access/${link.token}/download`;
+    const ok = await call(path, "POST", { file_id: inFolder.id });
+    assert.equal(ok.status, 200);
+    assert.equal(await (await fetch(ok.body.download_url)).text(), "inside folder");
+    assert.equal((await call(path, "POST", { file_id: rootFile.id })).status, 404);
+    assert.equal((await call(path, "POST", { file_id: { $ne: null } })).status, 400);
+    assert.equal((await call(path, "POST")).status, 400);
+  });
+
+  await check("duplicates survive version uploads and deletions of each other", async () => {
+    const usedBefore = await storageUsed();
+    const original = await upload("original.txt", "shared content");
+    const copyRes = await call("/api/files/request-upload-url", "POST", {
+      ...original.meta,
+      name: "copy.txt",
+      deduplicate: true,
+    });
+    const copy = copyRes.body.file;
+
+    assert.equal((await uploadVersion(original.id, "original v2")).status, 201);
+    const [, oldVersion] = (await call(`/api/files/${original.id}/versions`)).body.versions;
+    assert.equal(
+      (await call(`/api/files/${original.id}/versions/${oldVersion.id}`, "DELETE")).status,
+      200
+    );
+    assert.equal(await readFile(copy.id), "shared content");
+
+    // Both files can hold the same stored object in their history
+    const second = await call("/api/files/request-upload-url", "POST", {
+      ...original.meta,
+      name: "copy2.txt",
+      deduplicate: true,
+    });
+    assert.equal((await uploadVersion(copy.id, "copy v2")).status, 201);
+    assert.equal((await uploadVersion(second.body.file.id, "copy2 v2")).status, 201);
+
+    assert.equal((await call(`/api/files/${copy.id}/permanent`, "DELETE")).status, 200);
+    const [, kept] = (await call(`/api/files/${second.body.file.id}/versions`)).body.versions;
+    assert.equal(await readFile(second.body.file.id, kept.id), "shared content");
+
+    for (const id of [second.body.file.id, original.id]) {
+      assert.equal((await call(`/api/files/${id}/permanent`, "DELETE")).status, 200);
+    }
+    assert.equal(await storageUsed(), usedBefore);
+  });
+
+  await check("permanent folder delete succeeds and removes versions", async () => {
+    const usedBefore = await storageUsed();
+    const doomed = await createFolder("Doomed");
+    const file = await upload("doomed.txt", "doomed v1", { folder: doomed.id });
+    assert.equal((await uploadVersion(file.id, "doomed v2")).status, 201);
+    assert.equal((await call(`/api/folders/${doomed.id}/permanent`, "DELETE")).status, 200);
+    assert.equal(await FileVersion.countDocuments({ file_id: file.id }), 0);
+    assert.equal(await storageUsed(), usedBefore);
+  });
+
+  await check("share password guessing is limited", async () => {
+    const link = await share(inFolder.id, "file", { password: "correct horse" });
+    const path = `/api/shares/access/${link.token}`;
+    for (let i = 0; i < 25; i++) assert.equal((await call(path)).status, 401);
+    for (let i = 0; i < 20; i++) {
+      assert.equal((await call(path, "POST", { password: `guess${i}` })).status, 401);
+    }
+    assert.equal((await call(path, "POST", { password: "guess" })).status, 429);
+  });
+};
+
+try {
+  await run();
+} catch (err) {
+  failures += 1;
+  console.error(`   --> FAIL: test run stopped: ${err.stack}`);
+} finally {
+  if (userId) {
+    // Delete through the API first, so stored objects are removed too
+    await call("/api/trash/empty", "POST");
+    for (const f of await File.find({ owner_id: userId })) {
+      await call(`/api/files/${f._id}/permanent`, "DELETE");
+    }
+    await Promise.all([
+      User.deleteOne({ _id: userId }),
+      Folder.deleteMany({ owner_id: userId }),
+      Share.deleteMany({ owner_id: userId }),
+      ActivityLog.deleteMany({ user_id: userId }),
+    ]);
+  }
+  console.log(failures ? `\n${failures} CHECK(S) FAILED` : "\nALL REGRESSION CHECKS PASSED");
+  process.exit(failures ? 1 : 0);
+}

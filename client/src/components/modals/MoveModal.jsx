@@ -17,7 +17,8 @@ export function MoveModal({ isOpen, onClose, item, onMove, isLoading }) {
       setLoadingFolders(true);
       try {
         const { data } = await api.get("/api/folders", {
-          params: { parent_id: parentId || null },
+          // axios drops null params, so the root folder is sent as "null"
+          params: { parent_id: parentId || "null" },
         });
         // Filter out the item being moved (if it is a folder)
         const filtered = (data.folders || []).filter(

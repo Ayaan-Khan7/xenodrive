@@ -197,10 +197,19 @@ const runAuthTests = async () => {
       email: testEmail,
     });
     console.log(`   Status: ${forgotRes.statusCode}`);
-    if (forgotRes.statusCode === 200 && forgotRes.body.data.resetToken) {
-      resetToken = forgotRes.body.data.resetToken;
-      console.log(`   Reset token received: ${resetToken.substring(0, 15)}...`);
-      console.log("   --> PASS: Password reset token generated.\n");
+    const unknownRes = await makeRequest("/api/auth/forgot-password", "POST", {
+      email: `unknown_${Date.now()}@example.com`,
+    });
+    const resetUser = await User.findOne({ email: testEmail }).select("+resetPasswordToken");
+    if (
+      forgotRes.statusCode === 200 &&
+      resetUser.resetPasswordToken &&
+      JSON.stringify(forgotRes.body) === JSON.stringify(unknownRes.body)
+    ) {
+      // The real token is only emailed, so issue one directly to test the reset step
+      resetToken = resetUser.generateResetPasswordToken();
+      await resetUser.save({ validateBeforeSave: false });
+      console.log("   --> PASS: Reset requested; response reveals neither the token nor whether the account exists.\n");
     } else {
       throw new Error(`Forgot password failed: ${JSON.stringify(forgotRes.body)}`);
     }
