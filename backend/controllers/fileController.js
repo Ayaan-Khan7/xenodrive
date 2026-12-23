@@ -7,10 +7,9 @@ import {
   generatePresignedUploadUrl,
   generatePresignedDownloadUrl,
   verifyObjectExists,
-  deleteObjectFromR2,
-  deleteObjectsFromR2,
   extractTextFromStorage,
 } from "../services/r2StorageService.js";
+import { releaseStorageKeys, recalculateStorageUsed } from "../services/storageUsageService.js";
 import { logActivity } from "../utils/activityLogger.js";
 import { AppError } from "../utils/appError.js";
 import { ApiResponse } from "../utils/apiResponse.js";
@@ -24,6 +23,11 @@ import { logger } from "../utils/logger.js";
 const sanitizeFileName = (fileName) => {
   return fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
 };
+
+/**
+ * Escape user input so it is matched literally inside a regular expression
+ */
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
  * @desc    Request a secure presigned upload URL for direct browser-to-R2 upload (with SHA-256 duplicate detection)
@@ -170,7 +174,7 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
   const user = await User.findById(req.user._id);
   if (user.storage_used + actualSize > user.storage_limit) {
     // Delete orphan file from R2 to prevent storage leakage
-    await deleteObjectFromR2(storage_key);
+    await releaseStorageKeys([storage_key]);
     return next(new AppError("Storage quota exceeded. File upload was rejected.", 400));
   }
 
@@ -233,12 +237,16 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
  * @access  Private
  */
 export const getFiles = asyncHandler(async (req, res) => {
-  const { folder_id, search, type, date_range, sort } = req.query;
+  const { folder_id, date_range, sort } = req.query;
+  const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+  const type = typeof req.query.type === "string" ? req.query.type : "";
 
   const query = {
     owner_id: req.user._id,
     is_trashed: false,
   };
+  // Each entry is an $or group, and a file must match every group
+  const conditions = [];
 
   // 1. Folder filter
   if (folder_id !== undefined && folder_id !== "all") {
@@ -246,22 +254,26 @@ export const getFiles = asyncHandler(async (req, res) => {
   }
 
   // 2. Search query (matches filename OR extracted text content)
-  if (search && search.trim()) {
-    const term = search.trim();
-    query.$or = [
-      { name: { $regex: term, $options: "i" } },
-      { extracted_text: { $regex: term, $options: "i" } },
-    ];
+  if (search) {
+    const term = escapeRegex(search);
+    conditions.push({
+      $or: [
+        { name: { $regex: term, $options: "i" } },
+        { extracted_text: { $regex: term, $options: "i" } },
+      ],
+    });
   }
 
   // 3. File type category or extension filter
   if (type && type !== "all") {
     const t = type.toLowerCase();
     if (t === "documents") {
-      query.$or = [
-        { mime_type: { $regex: "pdf|word|sheet|excel|document|text|presentation|csv", $options: "i" } },
-        { name: { $regex: "\\.(pdf|doc|docx|xls|xlsx|txt|rtf|csv|md|json)$", $options: "i" } },
-      ];
+      conditions.push({
+        $or: [
+          { mime_type: { $regex: "pdf|word|sheet|excel|document|text|presentation|csv", $options: "i" } },
+          { name: { $regex: "\\.(pdf|doc|docx|xls|xlsx|txt|rtf|csv|md|json)$", $options: "i" } },
+        ],
+      });
     } else if (t === "images") {
       query.mime_type = { $regex: "^image/", $options: "i" };
     } else if (t === "videos") {
@@ -269,10 +281,12 @@ export const getFiles = asyncHandler(async (req, res) => {
     } else if (t === "audio") {
       query.mime_type = { $regex: "^audio/", $options: "i" };
     } else if (t === "archives") {
-      query.$or = [
-        { mime_type: { $regex: "zip|tar|rar|7z|compressed", $options: "i" } },
-        { name: { $regex: "\\.(zip|tar|gz|rar|7z)$", $options: "i" } },
-      ];
+      conditions.push({
+        $or: [
+          { mime_type: { $regex: "zip|tar|rar|7z|compressed", $options: "i" } },
+          { name: { $regex: "\\.(zip|tar|gz|rar|7z)$", $options: "i" } },
+        ],
+      });
     } else {
       // Specific extension filter (e.g. 'pdf')
       const sanitizedExt = t.replace(/[^a-z0-9]/g, "");
@@ -295,6 +309,8 @@ export const getFiles = asyncHandler(async (req, res) => {
     }
   }
 
+  if (conditions.length > 0) query.$and = conditions;
+
   // 5. Sorting
   const sortMap = {
     name_asc: { name: 1 },
@@ -310,8 +326,8 @@ export const getFiles = asyncHandler(async (req, res) => {
 
   // If search query is present, annotate which files matched inside content
   let annotatedFiles = files.map((f) => f.toJSON());
-  if (search && search.trim()) {
-    const lowerTerm = search.trim().toLowerCase();
+  if (search) {
+    const lowerTerm = search.toLowerCase();
     annotatedFiles = annotatedFiles.map((f) => {
       const nameMatch = f.name.toLowerCase().includes(lowerTerm);
       const textMatch = f.extracted_text && f.extracted_text.toLowerCase().includes(lowerTerm);
@@ -602,41 +618,16 @@ export const permanentDeleteFile = asyncHandler(async (req, res, next) => {
     return next(new AppError("File not found", 404));
   }
 
-  // 1. Delete all past versions from storage and MongoDB
-  const versions = await FileVersion.find({ file_id: file._id });
-  const versionKeys = versions.map((v) => v.storage_key).filter(Boolean);
-  if (versionKeys.length > 0) {
-    await deleteObjectsFromR2(versionKeys);
-  }
-  const totalVersionsSize = versions.reduce((sum, v) => sum + (v.size || 0), 0);
+  // 1. Remove the records first, then any stored objects nothing else refers to
+  const versions = await FileVersion.find({ file_id: file._id }).select("storage_key").lean();
   await FileVersion.deleteMany({ file_id: file._id });
-
-  // 2. Delete main active object from Cloudflare R2 only if no other file references it
-  const otherFilesWithKey = await File.countDocuments({
-    _id: { $ne: file._id },
-    storage_key: file.storage_key,
-  });
-  if (otherFilesWithKey === 0) {
-    await deleteObjectFromR2(file.storage_key);
-  }
-
-  // 3. Reduce user's storage consumption (only deduct if no other file owned by this user uses the key)
-  const userOtherFilesWithKey = await File.countDocuments({
-    _id: { $ne: file._id },
-    owner_id: req.user._id,
-    storage_key: file.storage_key,
-  });
-  const user = await User.findById(req.user._id);
-  if (user) {
-    const bytesToFree = (userOtherFilesWithKey === 0 ? file.size : 0) + totalVersionsSize;
-    user.storage_used = Math.max(0, user.storage_used - bytesToFree);
-    await user.save();
-  }
-
-  // 4. Remove document from MongoDB
   await File.findByIdAndDelete(file._id);
+  await releaseStorageKeys([file.storage_key, ...versions.map((v) => v.storage_key)]);
 
-  // 5. Log activity
+  // 2. Update the user's storage consumption
+  await recalculateStorageUsed(req.user._id);
+
+  // 3. Log activity
   await logActivity({
     userId: req.user._id,
     action: "permanent_delete",
@@ -646,7 +637,7 @@ export const permanentDeleteFile = asyncHandler(async (req, res, next) => {
   });
 
   logger.info(
-    `Permanently deleted file: ${file.name} (${file._id}) and ${versions.length} versions, freed ${file.size + totalVersionsSize} bytes`
+    `Permanently deleted file: ${file.name} (${file._id}) and ${versions.length} versions`
   );
 
   return res.status(200).json({

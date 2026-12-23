@@ -30,7 +30,8 @@ const SharedFile = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [isUnlocking, setIsUnlocking] = useState(false);
   const [passwordError, setPasswordError] = useState("");
-  const [isDownloading, setIsDownloading] = useState(false);
+  // id of the file being downloaded, or null
+  const [downloadingId, setDownloadingId] = useState(null);
 
   useEffect(() => {
     if (!token) return;
@@ -89,11 +90,12 @@ const SharedFile = () => {
     }
   };
 
-  const handleDownload = async () => {
-    setIsDownloading(true);
+  const handleDownload = async (fileId) => {
+    setDownloadingId(fileId);
     try {
       const { data } = await api.post(`/api/shares/access/${token}/download`, {
         password: password || undefined,
+        file_id: fileId,
       });
       if (data.download_url) {
         window.open(data.download_url, "_blank");
@@ -101,7 +103,7 @@ const SharedFile = () => {
     } catch (err) {
       toast.error(err?.response?.data?.error || "Failed to download file");
     } finally {
-      setIsDownloading(false);
+      setDownloadingId(null);
     }
   };
 
@@ -313,8 +315,8 @@ const SharedFile = () => {
                 <Button
                   variant="primary"
                   icon={DownloadIcon}
-                  onClick={handleDownload}
-                  isLoading={isDownloading}
+                  onClick={() => handleDownload(file.id)}
+                  isLoading={downloadingId === file.id}
                 >
                   Download
                 </Button>
@@ -322,7 +324,13 @@ const SharedFile = () => {
             </div>
 
             {/* Preview */}
-            {renderFilePreview()}
+            {renderFilePreview() || (
+              <p className="text-sm text-slate-400 text-center py-8">
+                {permission === "view"
+                  ? "This file type can't be previewed, and downloads are disabled for this link."
+                  : "Preview not available for this file type."}
+              </p>
+            )}
           </div>
         ) : folder ? (
           <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-6">
@@ -359,6 +367,18 @@ const SharedFile = () => {
                     <span className="text-xs text-slate-400 shrink-0">
                       {formatBytes(f.size)}
                     </span>
+                    {permission === "download" && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={DownloadIcon}
+                        onClick={() => handleDownload(f.id)}
+                        isLoading={downloadingId === f.id}
+                        aria-label={`Download ${f.name}`}
+                      >
+                        Download
+                      </Button>
+                    )}
                   </div>
                 ))}
               </div>

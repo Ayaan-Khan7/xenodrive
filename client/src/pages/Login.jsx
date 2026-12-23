@@ -119,9 +119,9 @@ const Login = ({ mode = "login" }) => {
                     {isForgot && resetLinkSent ? (
                         <div className="space-y-4">
                             <div className="p-4 bg-orange-50 border border-orange-200 rounded-xl text-sm text-slate-700 space-y-1">
-                                <p className="font-medium text-orange-900">Reset instructions generated!</p>
+                                <p className="font-medium text-orange-900">Check your email</p>
                                 <p className="text-xs text-orange-700">
-                                    If an account exists for <span className="font-semibold">{form.email}</span>, password reset instructions have been generated.
+                                    If an account exists for <span className="font-semibold">{form.email}</span>, a password reset link has been sent. It expires in 15 minutes.
                                 </p>
                             </div>
                             <Link to="/login" className="block text-center text-sm font-medium text-orange-600 hover:underline">

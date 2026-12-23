@@ -84,11 +84,12 @@ const Drive = () => {
         isGlobal
           ? Promise.resolve({ data: { folders: [] } })
           : api.get("/api/folders", {
-              params: { parent_id: currentFolderId || null },
+              // axios drops null params, so the root folder is sent as "null"
+              params: { parent_id: currentFolderId || "null" },
             }),
         api.get("/api/files", {
           params: {
-            folder_id: isGlobal ? "all" : (currentFolderId || null),
+            folder_id: isGlobal ? "all" : (currentFolderId || "null"),
             sort: sortBy,
             search: debouncedSearch || undefined,
             type: searchType !== "all" ? searchType : undefined,

@@ -21,7 +21,7 @@ const fileVersionSchema = new mongoose.Schema(
     storage_key: {
       type: String,
       required: true,
-      unique: true,
+      // Not unique: deduplicated files share one stored object
       index: true,
     },
     size: {

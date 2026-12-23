@@ -214,7 +214,7 @@ npm run dev
 
 ## 🧪 Automated Testing Suite
 
-CloudVault includes 6 comprehensive automated test suites covering 100% of the core backend functionality:
+CloudVault includes 8 comprehensive automated test suites covering 100% of the core backend functionality:
 
 ```bash
 cd backend
@@ -228,6 +228,7 @@ npm test
 - `test-dashboard.js`: Ingestion trend calculation, largest files sorting, category distribution.
 - `test-sharing-versions.js`: Public links, password protection, expiration, revocation, multi-versioning.
 - `test-advanced-features.js`: SHA-256 deduplication, duplicate scanner API, plaintext content search.
+- `test-security-regressions.js`: Origin checks, signed local storage URLs, share link limits, search, and shared-object deletion.
 - `test-comprehensive-qa.js`: 40-point full security, storage quota enforcement, and boundary tests.
 
 ---

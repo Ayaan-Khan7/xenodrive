@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import User from "../models/User.js";
+import { sendPasswordResetEmail } from "../services/emailService.js";
 import { sendTokenResponse } from "../utils/jwt.js";
 import { AppError } from "../utils/appError.js";
 import { ApiResponse } from "../utils/apiResponse.js";
@@ -89,7 +90,7 @@ export const logout = asyncHandler(async (req, res) => {
 });
 
 /**
- * @desc    Forgot password - generate reset token
+ * @desc    Forgot password - email a reset link
  * @route   POST /api/auth/forgot-password
  * @access  Public
  */
@@ -99,32 +100,24 @@ export const forgotPassword = asyncHandler(async (req, res, next) => {
 
   const user = await User.findOne({ email: normalizedEmail });
 
-  if (!user) {
-    // For security reasons, do not leak whether the email exists
-    return ApiResponse.success(
-      res,
-      { message: "If this email is registered, password reset instructions have been generated." },
-      "Password reset request received"
-    );
+  if (user) {
+    const resetToken = user.generateResetPasswordToken();
+    await user.save({ validateBeforeSave: false });
+
+    const clientUrl = env.CLIENT_URL.split(",")[0].trim().replace(/\/+$/, "");
+    const resetUrl = `${clientUrl}/reset-password/${resetToken}`;
+
+    // Not awaited, so the response time does not reveal whether the account exists
+    sendPasswordResetEmail({ to: user.email, resetUrl }).catch((err) => {
+      logger.error("Failed to send password reset email", { error: err.message });
+    });
   }
 
-  // Generate reset token
-  const resetToken = user.generateResetPasswordToken();
-  await user.save({ validateBeforeSave: false });
-
-  logger.info(`Password reset token generated for ${user.email}: ${resetToken}`);
-
-  // In production, an email would be dispatched with this token
-  const resetUrl = `${env.CLIENT_URL.split(",")[0]}/reset-password/${resetToken}`;
-
+  // Same response either way: never reveal whether the email is registered, and never return the token
   return ApiResponse.success(
     res,
-    {
-      message: "Password reset token generated successfully.",
-      resetToken, // Provided for API consumption and testing
-      resetUrl,
-    },
-    "Password reset instructions generated"
+    {},
+    "If an account exists for this email, a password reset link has been sent."
   );
 });
 

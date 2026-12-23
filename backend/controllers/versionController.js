@@ -6,9 +6,9 @@ import {
   generatePresignedUploadUrl,
   generatePresignedDownloadUrl,
   verifyObjectExists,
-  deleteObjectFromR2,
   copyObjectInStorage,
 } from "../services/r2StorageService.js";
+import { releaseStorageKeys, recalculateStorageUsed } from "../services/storageUsageService.js";
 import { AppError } from "../utils/appError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { logActivity } from "../utils/activityLogger.js";
@@ -100,7 +100,7 @@ export const confirmVersionUpload = asyncHandler(async (req, res, next) => {
   // 3. Quota check
   const user = await User.findById(req.user._id);
   if (user.storage_used + actualSize > user.storage_limit) {
-    await deleteObjectFromR2(storage_key);
+    await releaseStorageKeys([storage_key]);
     return next(new AppError("Storage quota exceeded.", 400));
   }
 
@@ -320,18 +320,11 @@ export const deleteFileVersion = asyncHandler(async (req, res, next) => {
     return next(new AppError("Version not found", 404));
   }
 
-  // 1. Physically delete object from Cloudflare R2 / storage
-  await deleteObjectFromR2(version.storage_key);
-
-  // 2. Reclaim storage quota
-  const user = await User.findById(req.user._id);
-  if (user) {
-    user.storage_used = Math.max(0, user.storage_used - (version.size || 0));
-    await user.save();
-  }
-
-  // 3. Delete version record from MongoDB
+  // Remove the record first. The stored object is only deleted if no other file or
+  // version uses it (deduplicated files share one object).
   await FileVersion.findByIdAndDelete(version._id);
+  await releaseStorageKeys([version.storage_key]);
+  await recalculateStorageUsed(req.user._id);
 
   await logActivity({
     userId: req.user._id,
@@ -342,7 +335,7 @@ export const deleteFileVersion = asyncHandler(async (req, res, next) => {
   });
 
   logger.info(
-    `Deleted version ${version.version_number} of file ${file.name}. Reclaimed ${version.size} bytes.`
+    `Deleted version ${version.version_number} of file ${file.name}.`
   );
 
   return res.status(200).json({

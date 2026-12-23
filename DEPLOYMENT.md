@@ -134,9 +134,11 @@ Before deploying, ensure you have active accounts on each provider. All services
 | `NODE_ENV` | `production` | Enables production security & cookies |
 | `PORT` | `10000` | Render default port |
 | `MONGODB_URI` | `mongodb+srv://...` | Your Atlas connection string |
-| `CLIENT_URL` | `https://your-frontend.vercel.app` | Updated after Vercel deploy (comma-separated) |
+| `CLIENT_URL` | `https://your-frontend.vercel.app` | Exact frontend URLs, updated after Vercel deploy (comma-separated). Other origins are blocked |
 | `JWT_SECRET` | `(64-char random hex string)` | Secure JWT signing key |
 | `JWT_EXPIRES_IN` | `7d` | Session duration |
+| `RESEND_API_KEY` | `(Your Resend API key)` | Sends password reset emails |
+| `EMAIL_FROM` | `XenoDrive <noreply@your-domain.com>` | Sender, on a domain verified in Resend |
 | `R2_ACCOUNT_ID` | `(Your Cloudflare Account ID)` | Cloudflare account ID |
 | `R2_ACCESS_KEY_ID` | `(Your R2 Access Key ID)` | Cloudflare R2 access key |
 | `R2_SECRET_ACCESS_KEY` | `(Your R2 Secret Access Key)` | Cloudflare R2 secret key |
