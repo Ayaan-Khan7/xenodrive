@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -32,10 +33,40 @@ export const getLocalFilePath = (key) => {
   const safeKey = key.replace(/^[/\\]+/, "").replace(/[/\\]/g, path.sep);
   const targetPath = path.resolve(LOCAL_UPLOADS_DIR, safeKey);
   // Prevent directory traversal attacks
-  if (!targetPath.startsWith(LOCAL_UPLOADS_DIR)) {
+  if (!targetPath.startsWith(LOCAL_UPLOADS_DIR + path.sep)) {
     throw new AppError("Invalid storage path traversal attempt", 400);
   }
   return targetPath;
+};
+
+/**
+ * Sign the parameters of a local storage URL, mirroring what S3 presigned URLs do.
+ */
+const signLocalParams = (action, params) =>
+  crypto
+    .createHmac("sha256", env.JWT_SECRET)
+    .update(JSON.stringify(["local-storage", action, ...Object.entries(params).sort()]))
+    .digest("hex");
+
+const buildLocalUrl = (action, params, expiresIn) => {
+  const signed = { ...params, expires: String(Date.now() + expiresIn * 1000) };
+  const query = new URLSearchParams({ ...signed, signature: signLocalParams(action, signed) });
+  return `http://localhost:${env.PORT}/api/files/storage/${action}?${query}`;
+};
+
+/**
+ * Check a local storage URL's signature and expiry
+ */
+export const verifyLocalUrl = (action, query) => {
+  const { signature, ...params } = query;
+  if (typeof signature !== "string") return false;
+  const expected = Buffer.from(signLocalParams(action, params));
+  const actual = Buffer.from(signature);
+  return (
+    actual.length === expected.length &&
+    crypto.timingSafeEqual(actual, expected) &&
+    Number(params.expires) > Date.now()
+  );
 };
 
 /**
@@ -67,8 +98,7 @@ export const generatePresignedUploadUrl = async ({
   }
 
   // Local Storage Fallback
-  const host = `http://localhost:${env.PORT}`;
-  const uploadUrl = `${host}/api/files/storage/upload?key=${encodeURIComponent(key)}`;
+  const uploadUrl = buildLocalUrl("upload", { key, size: String(size) }, expiresIn);
   logger.info(`Generated local storage upload URL for key: ${key}`);
 
   return {
@@ -106,12 +136,11 @@ export const generatePresignedDownloadUrl = async ({
   }
 
   // Local Storage Fallback
-  const host = `http://localhost:${env.PORT}`;
-  let downloadUrl = `${host}/api/files/storage/content?key=${encodeURIComponent(key)}`;
-  if (fileName) downloadUrl += `&name=${encodeURIComponent(fileName)}`;
-  if (isDownload) downloadUrl += `&download=true`;
+  const params = { key };
+  if (fileName) params.name = fileName;
+  if (isDownload) params.download = "true";
 
-  return downloadUrl;
+  return buildLocalUrl("content", params, expiresIn);
 };
 
 /**

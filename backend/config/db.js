@@ -1,6 +1,8 @@
 import mongoose from "mongoose";
 import dns from "dns";
 import { env } from "./env.js";
+import File from "../models/File.js";
+import FileVersion from "../models/FileVersion.js";
 import { logger } from "../utils/logger.js";
 
 // Ensure resilient SRV record resolution across all network providers
@@ -33,17 +35,22 @@ export const connectDB = async () => {
 
     logger.info(`MongoDB connected: ${conn.connection.host}/${conn.connection.name}`);
 
-    // Drop legacy unique index on storage_key if present to support deduplication
-    try {
-      const filesCol = conn.connection.collection("files");
-      const indexes = await filesCol.indexes();
-      const storageKeyIndex = indexes.find((idx) => idx.name === "storage_key_1");
-      if (storageKeyIndex && storageKeyIndex.unique) {
-        await filesCol.dropIndex("storage_key_1");
-        logger.info("Dropped legacy unique index storage_key_1 to support file deduplication");
+    // Drop legacy unique indexes on storage_key: deduplicated files share one stored object
+    for (const Model of [File, FileVersion]) {
+      try {
+        const indexes = await Model.collection.indexes();
+        const legacy = indexes.find((idx) => idx.name === "storage_key_1" && idx.unique);
+        if (legacy) {
+          await Model.collection.dropIndex("storage_key_1");
+          await Model.createIndexes();
+          logger.info(`Replaced legacy unique storage_key index on ${Model.modelName}`);
+        }
+      } catch (err) {
+        // NamespaceNotFound (26): the collection does not exist yet
+        if (err.code !== 26) {
+          logger.warn(`Could not check storage_key index on ${Model.modelName}: ${err.message}`);
+        }
       }
-    } catch {
-      // Ignore if collection does not exist yet or index already dropped
     }
 
     return conn;

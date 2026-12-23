@@ -7,11 +7,12 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "test": "node test-server.js && node test-auth.js && node test-drive.js && node test-dashboard.js && node test-sharing-versions.js && node test-advanced-features.js",
+    "test": "node test-server.js && node test-auth.js && node test-drive.js && node test-dashboard.js && node test-sharing-versions.js && node test-advanced-features.js && node test-security-regressions.js",
     "test:drive": "node test-drive.js",
     "test:dashboard": "node test-dashboard.js",
     "test:sharing": "node test-sharing-versions.js",
     "test:advanced": "node test-advanced-features.js",
+    "test:security": "node test-security-regressions.js",
     "test:qa": "node test-comprehensive-qa.js",
     "test:r2": "node test-r2.js",
     "configure:cors": "node scripts/configureCors.js"
@@ -36,7 +37,7 @@
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^8.12.0",
+    "mongoose": "^9.13.6",
     "multer": "^2.5.0"
   }
 }

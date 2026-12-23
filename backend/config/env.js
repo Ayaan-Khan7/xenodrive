@@ -9,9 +9,13 @@ export const env = {
   MONGODB_URI: process.env.MONGODB_URI || "mongodb://localhost:27017/cloudvault",
   CLIENT_URL: process.env.CLIENT_URL || "http://localhost:5173",
   RATE_LIMIT_WINDOW_MS: parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
-  RATE_LIMIT_MAX: parseInt(process.env.RATE_LIMIT_MAX, 10) || 100,
+  RATE_LIMIT_MAX: parseInt(process.env.RATE_LIMIT_MAX, 10) || 1000,
   JWT_SECRET: process.env.JWT_SECRET || "xenodrive_dev_secret_key_change_in_prod",
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || "7d",
+
+  // Transactional email (password resets) via Resend
+  RESEND_API_KEY: process.env.RESEND_API_KEY || "",
+  EMAIL_FROM: process.env.EMAIL_FROM || "",
 
   // S3-Compatible Object Storage (Cloudflare R2, Supabase S3, etc.)
   R2_ACCOUNT_ID: process.env.R2_ACCOUNT_ID || "",

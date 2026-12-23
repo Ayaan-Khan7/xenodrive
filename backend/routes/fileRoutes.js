@@ -1,5 +1,7 @@
 import fs from "fs";
 import path from "path";
+import { Transform } from "stream";
+import { pipeline } from "stream/promises";
 import { Router } from "express";
 import {
   requestUploadUrl,
@@ -21,7 +23,9 @@ import {
   deleteFileVersion,
   downloadFileVersion,
 } from "../controllers/versionController.js";
-import { getLocalFilePath } from "../services/r2StorageService.js";
+import { env } from "../config/env.js";
+import { getLocalFilePath, verifyLocalUrl } from "../services/r2StorageService.js";
+import { AppError } from "../utils/appError.js";
 import { protect } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import {
@@ -34,36 +38,53 @@ import {
 const router = Router();
 
 // ============================================================================
-// Public endpoints for local storage direct upload & streaming fallback
-// (Simulates S3/R2 direct presigned URLs when R2 credentials are not set)
+// Local storage upload & streaming fallback (simulates S3/R2 presigned URLs)
+// Only reachable with a signed, unexpired URL, and disabled once object storage is configured
 // ============================================================================
-router.put("/storage/upload", (req, res, next) => {
-  try {
-    const key = req.query.key;
-    if (!key) return res.status(400).send("Missing storage key");
+const requireSignedLocalUrl = (action) => (req, res, next) => {
+  if (env.isR2Configured) {
+    return next(new AppError("Local storage is disabled on this server", 404));
+  }
+  if (!verifyLocalUrl(action, req.query)) {
+    return next(new AppError("Invalid or expired storage URL", 403));
+  }
+  next();
+};
 
-    const filePath = getLocalFilePath(key);
+router.put("/storage/upload", requireSignedLocalUrl("upload"), async (req, res, next) => {
+  let filePath;
+  try {
+    const maxBytes = Number(req.query.size);
+    filePath = getLocalFilePath(req.query.key);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
 
-    const writeStream = fs.createWriteStream(filePath);
-    req.pipe(writeStream);
-
-    writeStream.on("finish", () => {
-      res.status(200).send("Upload complete");
+    let received = 0;
+    const enforceSize = new Transform({
+      transform(chunk, _encoding, callback) {
+        received += chunk.length;
+        if (received > maxBytes) {
+          callback(new AppError("Upload is larger than the declared file size", 413));
+        } else {
+          callback(null, chunk);
+        }
+      },
     });
 
-    writeStream.on("error", (err) => {
-      res.status(500).send(err.message);
-    });
+    // "wx": a signed URL can create its object once, never overwrite an existing one
+    await pipeline(req, enforceSize, fs.createWriteStream(filePath, { flags: "wx" }));
+    res.status(200).send("Upload complete");
   } catch (err) {
+    if (err.code === "EEXIST") {
+      return next(new AppError("This upload URL has already been used", 409));
+    }
+    if (filePath) fs.rmSync(filePath, { force: true });
     next(err);
   }
 });
 
-router.get("/storage/content", (req, res, next) => {
+router.get("/storage/content", requireSignedLocalUrl("content"), (req, res, next) => {
   try {
     const { key, name, download } = req.query;
-    if (!key) return res.status(400).send("Missing storage key");
 
     const filePath = getLocalFilePath(key);
     if (!fs.existsSync(filePath)) {

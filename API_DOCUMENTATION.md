@@ -114,7 +114,7 @@ Log out and clear session cookie.
 - **Response `200 OK`:** Clears `token` cookie.
 
 ### `POST /api/auth/forgot-password`
-Request a password reset token.
+Email a password reset link. The response is the same whether or not the account exists, and never contains the token.
 - **Access:** Public
 - **Request Body:** `{ "email": "jane@example.com" }`
 
@@ -414,7 +414,7 @@ Unlock password-protected share link.
 - **Request Body:** `{ "password": "OptionalSecretPassword" }`
 
 ### `GET /api/shares/access/:token/download`
-Generate download binary URL for shared file.
+Generate download binary URL for a shared file. For folder shares, pass `file_id` (query or body) for a file directly inside the shared folder.
 - **Access:** Public
 - **Error Response `403 Forbidden` (if `permission === "view"`):**
 ```json
