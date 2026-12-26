@@ -109,7 +109,7 @@ Retrieve profile of currently authenticated user.
 ```
 
 ### `POST /api/auth/logout`
-Log out and clear session cookie.
+Log out: clears the session cookie and stops that token from working. Other devices stay logged in.
 - **Access:** Public / Private
 - **Response `200 OK`:** Clears `token` cookie.
 
@@ -119,7 +119,7 @@ Email a password reset link. The response is the same whether or not the account
 - **Request Body:** `{ "email": "jane@example.com" }`
 
 ### `POST /api/auth/reset-password/:token`
-Reset user password using token received via email.
+Reset user password using token received via email. Ends every session that was open before, and logs this one in.
 - **Access:** Public
 - **Request Body:** `{ "password": "NewSecurePassword123!" }`
 

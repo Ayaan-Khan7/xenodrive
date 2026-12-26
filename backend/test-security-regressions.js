@@ -1,5 +1,6 @@
 import assert from "assert/strict";
 import crypto from "crypto";
+import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import "./server.js";
 import { env } from "./config/env.js";
@@ -9,12 +10,14 @@ import FileVersion from "./models/FileVersion.js";
 import Folder from "./models/Folder.js";
 import Share from "./models/Share.js";
 import ActivityLog from "./models/ActivityLog.js";
+import RevokedToken from "./models/RevokedToken.js";
 
 const BASE = `http://127.0.0.1:${env.PORT}`;
 const ORIGIN = env.CLIENT_URL.split(",")[0].trim();
 let token;
 let userId;
 let otherUserId;
+const usedTokens = [];
 let failures = 0;
 
 const call = async (path, method = "GET", body, headers = {}) => {
@@ -90,6 +93,11 @@ const createFolder = async (name, parent = null) =>
 
 const share = async (id, type, options = {}) =>
   (await call("/api/shares", "POST", { resource_id: id, resource_type: type, ...options })).body.share;
+
+const as = (sessionToken) => ({ Authorization: `Bearer ${sessionToken}` });
+
+const sessionStatus = async (sessionToken) =>
+  (await call("/api/auth/me", "GET", null, as(sessionToken))).status;
 
 const run = async () => {
   console.log("\nRUNNING SECURITY & BUG REGRESSION TESTS\n");
@@ -421,6 +429,55 @@ const run = async () => {
     assert.ok((await listIds("files", "null")).includes(nested.id));
   });
 
+  const login = async (password) => {
+    const res = await call("/api/auth/login", "POST", { email, password });
+    assert.equal(res.status, 200);
+    assert.ok(!("token_version" in res.body.user), "token_version is exposed");
+    usedTokens.push(res.body.token);
+    return res.body.token;
+  };
+
+  await check("logging out ends that session and no other", async () => {
+    const [phone, laptop] = [await login("Password123!"), await login("Password123!")];
+    assert.equal(await sessionStatus(phone), 200);
+    assert.equal((await call("/api/auth/logout", "POST", null, as(phone))).status, 200);
+    assert.equal(await sessionStatus(phone), 401);
+    assert.equal(await sessionStatus(laptop), 200);
+
+    // The browser sends the token as a cookie
+    const asCookie = { Cookie: `token=${laptop}`, Authorization: "" };
+    assert.equal((await call("/api/auth/logout", "POST", null, asCookie)).status, 200);
+    assert.equal(await sessionStatus(laptop), 401);
+
+    // Logging out twice, with a broken token or without one still works
+    for (const old of [phone, "broken"]) {
+      assert.equal((await call("/api/auth/logout", "POST", null, as(old))).status, 200);
+    }
+    assert.equal((await call("/api/auth/logout", "POST", null, { Authorization: "" })).status, 200);
+  });
+
+  await check("a password reset ends every earlier session", async () => {
+    // Logins from before this check existed have no version in the token
+    const legacy = jwt.sign({ id: userId }, env.JWT_SECRET, { expiresIn: "7d" });
+    const before = token;
+    assert.equal(await sessionStatus(legacy), 200);
+    assert.equal(await sessionStatus(before), 200);
+
+    const user = await User.findById(userId);
+    const resetToken = user.generateResetPasswordToken();
+    await user.save({ validateBeforeSave: false });
+    const reset = await call(`/api/auth/reset-password/${resetToken}`, "POST", {
+      password: "NewPassword456!",
+    });
+    assert.equal(reset.status, 200);
+    token = reset.body.token; // the rest of the run, and the cleanup, use the new session
+
+    assert.equal(await sessionStatus(before), 401);
+    assert.equal(await sessionStatus(legacy), 401);
+    assert.equal(await sessionStatus(token), 200);
+    assert.equal(await sessionStatus(await login("NewPassword456!")), 200);
+  });
+
   await check("share password guessing is limited", async () => {
     const link = await share(inFolder.id, "file", { password: "correct horse" });
     const path = `/api/shares/access/${link.token}`;
@@ -449,6 +506,9 @@ try {
       Folder.deleteMany({ owner_id: userId }),
       Share.deleteMany({ owner_id: userId }),
       ActivityLog.deleteMany({ user_id: userId }),
+      RevokedToken.deleteMany({
+        _id: { $in: usedTokens.map((t) => crypto.createHash("sha256").update(t).digest("hex")) },
+      }),
     ]);
   }
   if (otherUserId) {
