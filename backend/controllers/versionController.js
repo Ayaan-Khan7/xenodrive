@@ -9,6 +9,9 @@ import {
   copyObjectInStorage,
 } from "../services/r2StorageService.js";
 import {
+  isOwnStorageKey,
+  claimUpload,
+  releaseUploadClaim,
   releaseStorageKeys,
   recalculateStorageUsed,
   reserveStorage,
@@ -92,9 +95,8 @@ export const confirmVersionUpload = asyncHandler(async (req, res, next) => {
     return next(new AppError("File not found or in trash", 404));
   }
 
-  // 1. Verify key prefix
-  const expectedPrefix = `users/${req.user._id}/`;
-  if (!storage_key || !storage_key.startsWith(expectedPrefix)) {
+  // 1. Verify user ownership of storage key path
+  if (!isOwnStorageKey(storage_key, req.user._id)) {
     return next(new AppError("Invalid or unauthorized storage key.", 403));
   }
 
@@ -102,7 +104,12 @@ export const confirmVersionUpload = asyncHandler(async (req, res, next) => {
   const r2Object = await verifyObjectExists(storage_key);
   const actualSize = r2Object.size || Number(size);
 
-  // 3. Check the quota and count the new version in the same step
+  // 3. Each upload can become only one version, even if it is confirmed twice at the same time
+  if (!(await claimUpload(storage_key))) {
+    return next(new AppError("This upload has already been confirmed.", 409));
+  }
+
+  // 4. Check the quota and count the new version in the same step
   if (!(await reserveStorage(req.user._id, actualSize))) {
     await releaseStorageKeys([storage_key]);
     return next(new AppError("Storage quota exceeded.", 400));
@@ -111,7 +118,7 @@ export const confirmVersionUpload = asyncHandler(async (req, res, next) => {
   const currentVersionNumber = file.version || 1;
   let archived;
   try {
-    // 4. Archive current active state into FileVersion collection
+    // 5. Archive current active state into FileVersion collection
     archived = await FileVersion.create({
       file_id: file._id,
       version_number: currentVersionNumber,
@@ -124,7 +131,7 @@ export const confirmVersionUpload = asyncHandler(async (req, res, next) => {
       change_summary: `Version ${currentVersionNumber}`,
     });
 
-    // 5. Update File document with new version content
+    // 6. Update File document with new version content
     const resolvedMime =
       r2Object.contentType && r2Object.contentType !== "application/octet-stream"
         ? r2Object.contentType
@@ -139,6 +146,7 @@ export const confirmVersionUpload = asyncHandler(async (req, res, next) => {
     await file.save();
   } catch (err) {
     await cancelReservation(req.user._id, actualSize);
+    await releaseUploadClaim(storage_key);
     throw err;
   }
 

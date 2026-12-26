@@ -241,6 +241,8 @@ Confirm completed direct upload, verify storage object, and create MongoDB file 
 }
 ```
 - **Response `201 Created`:** Returns created `file` document.
+- **Error `409 Conflict`:** This upload was already confirmed. Each upload can become one file or version.
+- **Error `404 Not Found`:** The object was not uploaded, or the target folder is not yours or is in the trash.
 
 ### `GET /api/files`
 List files with search, filtering, and sorting.
@@ -441,7 +443,7 @@ Confirm new version upload, archiving the current file into `FileVersion` and up
 - **Access:** Private
 
 ### `POST /api/files/:id/versions/:versionId/restore`
-Restore an older version to become the current active file.
+Restore an older version to become the current active file. The copy counts towards the storage quota.
 - **Access:** Private
 
 ### `DELETE /api/files/:id/versions/:versionId`

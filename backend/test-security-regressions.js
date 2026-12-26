@@ -1,5 +1,6 @@
 import assert from "assert/strict";
 import crypto from "crypto";
+import mongoose from "mongoose";
 import "./server.js";
 import { env } from "./config/env.js";
 import User from "./models/User.js";
@@ -94,9 +95,10 @@ const run = async () => {
   console.log("\nRUNNING SECURITY & BUG REGRESSION TESTS\n");
   await new Promise((resolve) => setTimeout(resolve, 1500));
 
+  const email = `regression_${Date.now()}@example.com`;
   const registered = await call("/api/auth/register", "POST", {
     name: "Regression User",
-    email: `regression_${Date.now()}@example.com`,
+    email,
     password: "Password123!",
   });
   token = registered.body.token;
@@ -260,6 +262,13 @@ const run = async () => {
     assert.equal(await File.countDocuments({ owner_id: otherUserId }), 0);
     assert.equal((await User.findById(otherUserId)).storage_used, 0);
 
+    // Nor can another user's object be claimed by walking up from one's own prefix
+    const sneaky = inFolder.storage_key.replace(userId, `${otherUserId}/../${userId}`);
+    assert.equal(
+      (await call("/api/files/confirm-upload", "POST", { ...meta, storage_key: sneaky }, asOther)).status,
+      403
+    );
+
     // A record planted before the fix must not show on the public page either
     await File.create({
       name: "old-planted.txt",
@@ -334,6 +343,40 @@ const run = async () => {
 
     assert.equal((await call(`${path}/${oldVersion.id}/restore`, "POST")).status, 200);
     assert.equal((await storageUsed()) - usedBefore, 100);
+  });
+
+  await check("an upload can be confirmed only once", async () => {
+    const usedBefore = await storageUsed();
+    const [pending] = await prepareUploads(1, 100);
+    const parallel = await confirmAll(Array(5).fill(pending));
+    assert.deepEqual(parallel.sort(), [201, 409, 409, 409, 409]);
+    assert.deepEqual(await confirmAll([pending]), [409]);
+    assert.equal(await File.countDocuments({ storage_key: pending.storage_key }), 1);
+
+    // The same holds for versions, and a file's own upload can't be reused as a version
+    const file = await File.findOne({ storage_key: pending.storage_key });
+    const path = `/api/files/${file.id}/versions`;
+    const [version] = await prepareUploads(1, 100, `${path}/request-upload-url`);
+    const versions = await confirmAll(Array(5).fill(version), `${path}/confirm-upload`);
+    assert.deepEqual(versions.sort(), [201, 409, 409, 409, 409]);
+    assert.deepEqual(await confirmAll([pending], `${path}/confirm-upload`), [409]);
+    assert.equal((await call(path)).body.versions.length, 2);
+    assert.equal((await storageUsed()) - usedBefore, 200);
+  });
+
+  await check("an old upload cannot be confirmed again after its claim expired", async () => {
+    const [pending] = await prepareUploads(1, 100);
+    assert.deepEqual(await confirmAll([pending]), [201]);
+    const claims = mongoose.connection.collection("uploadclaims");
+    assert.equal((await claims.deleteOne({ _id: pending.storage_key })).deletedCount, 1);
+    assert.deepEqual(await confirmAll([pending]), [409]);
+  });
+
+  await check("an upload can be confirmed again if saving it failed", async () => {
+    const [pending] = await prepareUploads(1, 100);
+    const tooLong = { ...pending, name: `${"n".repeat(300)}.txt` };
+    assert.deepEqual(await confirmAll([tooLong]), [400]);
+    assert.deepEqual(await confirmAll([pending]), [201]);
   });
 
   await check("share password guessing is limited", async () => {

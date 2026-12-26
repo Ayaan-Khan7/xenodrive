@@ -1,5 +1,6 @@
 import File from "../models/File.js";
 import FileVersion from "../models/FileVersion.js";
+import UploadClaim from "../models/UploadClaim.js";
 import User from "../models/User.js";
 import { deleteObjectsFromR2 } from "./r2StorageService.js";
 import { logger } from "../utils/logger.js";
@@ -32,6 +33,44 @@ export const releaseStorageKeys = async (keys) => {
     }
   }
 };
+
+/**
+ * Check that a storage key has the form the server creates for this user: users/<id>/<timestamp>-<name>.
+ * Comparing only the start is not enough: users/<me>/../<other user>/file starts with my prefix too.
+ */
+export const isOwnStorageKey = (key, userId) => {
+  const prefix = `users/${userId}/`;
+  return (
+    typeof key === "string" &&
+    key.startsWith(prefix) &&
+    /^\d+-[^/\\]+$/.test(key.slice(prefix.length))
+  );
+};
+
+/**
+ * Claim an uploaded object for one file or version. Returns false if it is already used,
+ * or if another request is confirming it right now.
+ */
+export const claimUpload = async (key) => {
+  try {
+    await UploadClaim.create({ _id: key });
+  } catch (err) {
+    if (err.code === 11000) return false;
+    throw err;
+  }
+
+  // Claims expire, so an older upload is recognised by the file or version it became
+  const [file, version] = await Promise.all([
+    File.exists({ storage_key: key }),
+    FileVersion.exists({ storage_key: key }),
+  ]);
+  return !file && !version;
+};
+
+/**
+ * Drop a claim when saving failed, so the same upload can be confirmed again
+ */
+export const releaseUploadClaim = (key) => UploadClaim.deleteOne({ _id: key });
 
 /**
  * Add bytes to a user's usage, but only if they fit in the quota. Returns false if they don't.

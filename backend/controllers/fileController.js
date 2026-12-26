@@ -10,6 +10,9 @@ import {
   extractTextFromStorage,
 } from "../services/r2StorageService.js";
 import {
+  isOwnStorageKey,
+  claimUpload,
+  releaseUploadClaim,
   releaseStorageKeys,
   recalculateStorageUsed,
   reserveStorage,
@@ -166,12 +169,20 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
   const { storage_key, name, size, mime_type, folder_id, checksum_sha256 } = req.body;
 
   // 1. Verify user ownership of storage key path
-  const expectedPrefix = `users/${req.user._id}/`;
-  if (!storage_key.startsWith(expectedPrefix)) {
+  if (!isOwnStorageKey(storage_key, req.user._id)) {
     return next(new AppError("Unauthorized storage key.", 403));
   }
 
-  // 2. Verify the target folder again: this request can name a different one than the URL request did
+  // 2. Verify object actually exists in Cloudflare R2
+  const r2Object = await verifyObjectExists(storage_key);
+  const actualSize = r2Object.size || Number(size);
+
+  // 3. Each upload can become only one file, even if it is confirmed twice at the same time
+  if (!(await claimUpload(storage_key))) {
+    return next(new AppError("This upload has already been confirmed.", 409));
+  }
+
+  // 4. Verify the target folder again: this request can name a different one than the URL request did
   const targetFolderId = folder_id && folder_id !== "null" ? folder_id : null;
   if (targetFolderId) {
     const folder = await Folder.findOne({
@@ -185,11 +196,7 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
     }
   }
 
-  // 3. Verify object actually exists in Cloudflare R2
-  const r2Object = await verifyObjectExists(storage_key);
-  const actualSize = r2Object.size || Number(size);
-
-  // 4. Check quota again with actual verified size, and count the file in the same step
+  // 5. Check quota again with actual verified size, and count the file in the same step
   if (!(await reserveStorage(req.user._id, actualSize))) {
     // Delete orphan file from R2 to prevent storage leakage
     await releaseStorageKeys([storage_key]);
@@ -202,7 +209,7 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
       ? r2Object.contentType
       : mime_type || "application/octet-stream";
 
-  // 5. Extract plaintext content for full-text search indexing (where practical)
+  // 6. Extract plaintext content for full-text search indexing (where practical)
   let extractedText = null;
   try {
     extractedText = await extractTextFromStorage(storage_key, resolvedMime, name.trim());
@@ -210,7 +217,7 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
     logger.warn(`Failed extracting text excerpt for ${name}: ${err.message}`);
   }
 
-  // 6. Save file metadata in MongoDB
+  // 7. Save file metadata in MongoDB
   let file;
   try {
     file = await File.create({
@@ -227,10 +234,11 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
     });
   } catch (err) {
     await cancelReservation(req.user._id, actualSize);
+    await releaseUploadClaim(storage_key);
     throw err;
   }
 
-  // 7. Log activity
+  // 8. Log activity
   await logActivity({
     userId: req.user._id,
     action: "upload",
