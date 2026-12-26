@@ -611,6 +611,12 @@ export const restoreFile = asyncHandler(async (req, res, next) => {
     return next(new AppError("File not found", 404));
   }
 
+  // If its folder is in the trash or deleted, the file would not show up in any folder: use the root
+  const movedToRoot =
+    Boolean(file.folder_id) &&
+    !(await Folder.exists({ _id: file.folder_id, owner_id: req.user._id, is_trashed: false }));
+  if (movedToRoot) file.folder_id = null;
+
   file.is_trashed = false;
   file.trashed_at = null;
   await file.save();
@@ -625,6 +631,9 @@ export const restoreFile = asyncHandler(async (req, res, next) => {
 
   return res.status(200).json({
     success: true,
+    message: movedToRoot
+      ? "Restored to My Drive, because its folder is in the trash or deleted"
+      : "Restored successfully",
     file,
   });
 });

@@ -379,6 +379,48 @@ const run = async () => {
     assert.deepEqual(await confirmAll([pending]), [201]);
   });
 
+  const listIds = async (type, parent) => {
+    const filter = type === "files" ? "folder_id" : "parent_id";
+    return (await call(`/api/${type}?${filter}=${parent}`)).body[type].map((item) => item.id);
+  };
+
+  await check("items restored from a trashed folder stay reachable", async () => {
+    const parent = await createFolder("Parent");
+    const child = await createFolder("Child", parent.id);
+    const grandchild = await createFolder("Grandchild", child.id);
+    const file = await upload("restored.txt", "restored alone", { folder: parent.id });
+    const deepFile = await upload("deep.txt", "restored with its folder", { folder: grandchild.id });
+    assert.equal((await call(`/api/folders/${parent.id}`, "DELETE")).status, 200);
+
+    assert.equal((await call(`/api/files/${file.id}/restore`, "POST")).status, 200);
+    assert.equal((await call(`/api/folders/${child.id}/restore`, "POST")).status, 200);
+    assert.ok((await listIds("files", "null")).includes(file.id), "file is not in the root");
+    assert.ok((await listIds("folders", "null")).includes(child.id), "folder is not in the root");
+    const { breadcrumbs } = (await call(`/api/folders/${grandchild.id}`)).body;
+    assert.deepEqual(breadcrumbs.map((b) => b.name), ["Child"]);
+
+    // Deleting the old parent for good must not take the restored items with it
+    assert.equal((await call(`/api/folders/${parent.id}/permanent`, "DELETE")).status, 200);
+    assert.equal(await readFile(file.id), "restored alone");
+    assert.equal(await readFile(deepFile.id), "restored with its folder");
+    assert.deepEqual(await listIds("files", grandchild.id), [deepFile.id]);
+  });
+
+  await check("a file returns to its folder if the folder still exists", async () => {
+    const home = await createFolder("Home");
+    const file = await upload("home.txt", "home", { folder: home.id });
+    assert.equal((await call(`/api/files/${file.id}`, "DELETE")).status, 200);
+    assert.equal((await call(`/api/files/${file.id}/restore`, "POST")).status, 200);
+    assert.deepEqual(await listIds("files", home.id), [file.id]);
+
+    // Trashed first, and its folder deleted for good before it is restored
+    const nested = await upload("nested.txt", "nested", { folder: home.id });
+    await File.updateOne({ _id: nested.id }, { is_trashed: true });
+    await Folder.deleteOne({ _id: home.id });
+    assert.equal((await call(`/api/files/${nested.id}/restore`, "POST")).status, 200);
+    assert.ok((await listIds("files", "null")).includes(nested.id));
+  });
+
   await check("share password guessing is limited", async () => {
     const link = await share(inFolder.id, "file", { password: "correct horse" });
     const path = `/api/shares/access/${link.token}`;

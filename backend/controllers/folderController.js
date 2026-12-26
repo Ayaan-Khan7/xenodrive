@@ -9,6 +9,25 @@ import { asyncHandler } from "../utils/asyncHandler.js";
 import { logger } from "../utils/logger.js";
 
 /**
+ * After a folder moved, give all folders below it their new ancestor path
+ */
+const updateDescendantPaths = async (folder, newPath) => {
+  const descendants = await Folder.find({
+    owner_id: folder.owner_id,
+    path: folder._id,
+  });
+
+  for (const desc of descendants) {
+    const sliceIndex = desc.path.findIndex((p) => p.toString() === folder._id.toString());
+    if (sliceIndex !== -1) {
+      const remainingPath = desc.path.slice(sliceIndex);
+      desc.path = [...newPath, ...remainingPath];
+      await desc.save();
+    }
+  }
+};
+
+/**
  * @desc    Get folders for current user (optionally filtered by parent_id)
  * @route   GET /api/folders
  * @access  Private
@@ -204,19 +223,7 @@ export const moveFolder = asyncHandler(async (req, res, next) => {
   await folder.save();
 
   // Update paths of all descendant folders
-  const descendants = await Folder.find({
-    owner_id: req.user._id,
-    path: folder._id,
-  });
-
-  for (const desc of descendants) {
-    const sliceIndex = desc.path.findIndex((p) => p.toString() === folder._id.toString());
-    if (sliceIndex !== -1) {
-      const remainingPath = desc.path.slice(sliceIndex);
-      desc.path = [...newPath, ...remainingPath];
-      await desc.save();
-    }
-  }
+  await updateDescendantPaths(folder, newPath);
 
   await logActivity({
     userId: req.user._id,
@@ -301,9 +308,19 @@ export const restoreFolder = asyncHandler(async (req, res, next) => {
     return next(new AppError("Folder not found", 404));
   }
 
+  // If its parent is in the trash or deleted, the folder would not show up anywhere: use the root
+  const movedToRoot =
+    Boolean(folder.parent_id) &&
+    !(await Folder.exists({ _id: folder.parent_id, owner_id: req.user._id, is_trashed: false }));
+  if (movedToRoot) {
+    folder.parent_id = null;
+    folder.path = [];
+  }
+
   folder.is_trashed = false;
   folder.trashed_at = null;
   await folder.save();
+  if (movedToRoot) await updateDescendantPaths(folder, []);
 
   // Find all descendant folders
   const descendantFolders = await Folder.find({
@@ -333,6 +350,9 @@ export const restoreFolder = asyncHandler(async (req, res, next) => {
 
   return res.status(200).json({
     success: true,
+    message: movedToRoot
+      ? "Restored to My Drive, because its parent folder is in the trash or deleted"
+      : "Restored successfully",
     folder,
   });
 });

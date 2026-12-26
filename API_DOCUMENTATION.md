@@ -314,7 +314,7 @@ Soft-delete file to Trash.
 - **Access:** Private
 
 ### `POST /api/files/:id/restore`
-Restore file from Trash.
+Restore file from Trash. If its folder is in the trash or deleted, the file moves to the root (`folder_id: null`).
 - **Access:** Private
 
 ### `DELETE /api/files/:id/permanent`
@@ -354,7 +354,7 @@ Soft-delete folder and all nested descendants to Trash.
 - **Access:** Private
 
 ### `POST /api/folders/:id/restore`
-Restore folder and all descendants from Trash.
+Restore folder and all descendants from Trash. If its parent is in the trash or deleted, the folder moves to the root (`parent_id: null`).
 - **Access:** Private
 
 ### `DELETE /api/folders/:id/permanent`
