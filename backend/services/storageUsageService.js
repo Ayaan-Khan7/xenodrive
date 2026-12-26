@@ -34,6 +34,25 @@ export const releaseStorageKeys = async (keys) => {
 };
 
 /**
+ * Add bytes to a user's usage, but only if they fit in the quota. Returns false if they don't.
+ * The check and the update are one database operation, so parallel uploads can't all pass
+ * the check before any of them is counted.
+ */
+export const reserveStorage = async (userId, bytes) => {
+  const result = await User.updateOne(
+    { _id: userId, $expr: { $lte: [{ $add: ["$storage_used", bytes] }, "$storage_limit"] } },
+    { $inc: { storage_used: bytes } }
+  );
+  return result.matchedCount === 1;
+};
+
+/**
+ * Give reserved bytes back when the upload or restore they were for fails
+ */
+export const cancelReservation = (userId, bytes) =>
+  User.updateOne({ _id: userId }, { $inc: { storage_used: -bytes } });
+
+/**
  * Recalculate a user's storage usage. Each stored object counts once, including
  * those held by trashed files and old versions, because they still occupy space.
  */

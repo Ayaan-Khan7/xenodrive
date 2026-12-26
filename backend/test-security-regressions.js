@@ -13,6 +13,7 @@ const BASE = `http://127.0.0.1:${env.PORT}`;
 const ORIGIN = env.CLIENT_URL.split(",")[0].trim();
 let token;
 let userId;
+let otherUserId;
 let failures = 0;
 
 const call = async (path, method = "GET", body, headers = {}) => {
@@ -232,6 +233,109 @@ const run = async () => {
     assert.equal(await storageUsed(), usedBefore);
   });
 
+  await check("files cannot be placed in another user's folder", async () => {
+    const link = await share(folder.id, "folder");
+    const listed = async () =>
+      (await call(`/api/shares/access/${link.token}`)).body.files.map((f) => f.name);
+
+    const other = await call("/api/auth/register", "POST", {
+      name: "Other User",
+      email: `regression_other_${Date.now()}@example.com`,
+      password: "Password123!",
+    });
+    otherUserId = other.body.user.id;
+    const asOther = { Authorization: `Bearer ${other.body.token}` };
+
+    // Ask for an upload URL without a folder, then name the victim's folder when confirming
+    const meta = { name: "planted.txt", size: 7, mime_type: "text/plain" };
+    const { body } = await call("/api/files/request-upload-url", "POST", meta, asOther);
+    assert.equal((await putObject(body.data.uploadUrl, "planted")).status, 200);
+    const planted = await call(
+      "/api/files/confirm-upload",
+      "POST",
+      { ...meta, storage_key: body.data.storage_key, folder_id: folder.id },
+      asOther
+    );
+    assert.equal(planted.status, 404);
+    assert.equal(await File.countDocuments({ owner_id: otherUserId }), 0);
+    assert.equal((await User.findById(otherUserId)).storage_used, 0);
+
+    // A record planted before the fix must not show on the public page either
+    await File.create({
+      name: "old-planted.txt",
+      original_name: "old-planted.txt",
+      size: 7,
+      storage_key: `users/${otherUserId}/old-planted.txt`,
+      folder_id: folder.id,
+      owner_id: otherUserId,
+    });
+    assert.deepEqual(await listed(), ["inside.txt"]);
+  });
+
+  // Upload `count` objects first, so a test can then send only the confirmations in parallel
+  const prepareUploads = (count, size, path = "/api/files/request-upload-url") =>
+    Promise.all(
+      Array.from({ length: count }, async (_, i) => {
+        const meta = { name: `parallel${i}.txt`, size, mime_type: "text/plain" };
+        const { body } = await call(path, "POST", meta);
+        assert.equal((await putObject(body.data.uploadUrl, "x".repeat(size))).status, 200);
+        return { ...meta, storage_key: body.data.storage_key };
+      })
+    );
+  const confirmAll = async (uploads, path = "/api/files/confirm-upload") =>
+    (await Promise.all(uploads.map((u) => call(path, "POST", u)))).map((r) => r.status);
+
+  await check("parallel uploads are all counted", async () => {
+    const usedBefore = await storageUsed();
+    const statuses = await confirmAll(await prepareUploads(10, 100));
+    assert.deepEqual(statuses, Array(10).fill(201));
+    assert.equal((await storageUsed()) - usedBefore, 1000);
+  });
+
+  await check("parallel uploads cannot exceed the quota", async () => {
+    const usedBefore = await storageUsed();
+    const uploads = await prepareUploads(10, 100);
+    await User.updateOne({ _id: userId }, { storage_limit: usedBefore + 350 }); // room for 3
+    try {
+      const statuses = await confirmAll(uploads);
+      assert.equal(statuses.filter((s) => s === 201).length, 3);
+      assert.equal(statuses.filter((s) => s === 400).length, 7);
+      assert.equal((await storageUsed()) - usedBefore, 300);
+    } finally {
+      await User.updateOne({ _id: userId }, { storage_limit: env.DEFAULT_STORAGE_LIMIT });
+    }
+  });
+
+  await check("a failed save gives the reserved space back", async () => {
+    const usedBefore = await storageUsed();
+    const [pending] = await prepareUploads(1, 100);
+    const tooLong = { ...pending, name: `${"n".repeat(300)}.txt` }; // the File model allows 255
+    assert.deepEqual(await confirmAll([tooLong]), [400]);
+    assert.equal(await storageUsed(), usedBefore);
+  });
+
+  await check("new and restored versions respect the quota", async () => {
+    const file = await upload("versions.txt", "v".repeat(100));
+    const path = `/api/files/${file.id}/versions`;
+    assert.equal((await uploadVersion(file.id, "w".repeat(100))).status, 201);
+    const [, oldVersion] = (await call(path)).body.versions;
+    const usedBefore = await storageUsed();
+
+    const [pending] = await prepareUploads(1, 100, `${path}/request-upload-url`);
+    await User.updateOne({ _id: userId }, { storage_limit: usedBefore + 50 });
+    try {
+      assert.deepEqual(await confirmAll([pending], `${path}/confirm-upload`), [400]);
+      assert.equal((await call(`${path}/${oldVersion.id}/restore`, "POST")).status, 400);
+      assert.equal(await storageUsed(), usedBefore);
+      assert.equal((await call(path)).body.versions.length, 2); // nothing was archived
+    } finally {
+      await User.updateOne({ _id: userId }, { storage_limit: env.DEFAULT_STORAGE_LIMIT });
+    }
+
+    assert.equal((await call(`${path}/${oldVersion.id}/restore`, "POST")).status, 200);
+    assert.equal((await storageUsed()) - usedBefore, 100);
+  });
+
   await check("share password guessing is limited", async () => {
     const link = await share(inFolder.id, "file", { password: "correct horse" });
     const path = `/api/shares/access/${link.token}`;
@@ -260,6 +364,13 @@ try {
       Folder.deleteMany({ owner_id: userId }),
       Share.deleteMany({ owner_id: userId }),
       ActivityLog.deleteMany({ user_id: userId }),
+    ]);
+  }
+  if (otherUserId) {
+    await Promise.all([
+      User.deleteOne({ _id: otherUserId }),
+      File.deleteMany({ owner_id: otherUserId }),
+      ActivityLog.deleteMany({ user_id: otherUserId }),
     ]);
   }
   console.log(failures ? `\n${failures} CHECK(S) FAILED` : "\nALL REGRESSION CHECKS PASSED");

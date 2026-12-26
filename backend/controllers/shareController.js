@@ -332,7 +332,11 @@ export const accessSharedResource = asyncHandler(async (req, res, next) => {
       return next(new AppError("Shared folder no longer exists or has been moved to trash", 404));
     }
 
-    const files = await File.find({ folder_id: folder._id, is_trashed: false });
+    const files = await File.find({
+      folder_id: folder._id,
+      owner_id: share.owner_id,
+      is_trashed: false,
+    });
 
     return res.status(200).json({
       success: true,

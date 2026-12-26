@@ -9,7 +9,12 @@ import {
   verifyObjectExists,
   extractTextFromStorage,
 } from "../services/r2StorageService.js";
-import { releaseStorageKeys, recalculateStorageUsed } from "../services/storageUsageService.js";
+import {
+  releaseStorageKeys,
+  recalculateStorageUsed,
+  reserveStorage,
+  cancelReservation,
+} from "../services/storageUsageService.js";
 import { logActivity } from "../utils/activityLogger.js";
 import { AppError } from "../utils/appError.js";
 import { ApiResponse } from "../utils/apiResponse.js";
@@ -166,19 +171,30 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
     return next(new AppError("Unauthorized storage key.", 403));
   }
 
-  // 2. Verify object actually exists in Cloudflare R2
+  // 2. Verify the target folder again: this request can name a different one than the URL request did
+  const targetFolderId = folder_id && folder_id !== "null" ? folder_id : null;
+  if (targetFolderId) {
+    const folder = await Folder.findOne({
+      _id: targetFolderId,
+      owner_id: req.user._id,
+      is_trashed: false,
+    });
+    if (!folder) {
+      await releaseStorageKeys([storage_key]);
+      return next(new AppError("Target folder not found or in trash.", 404));
+    }
+  }
+
+  // 3. Verify object actually exists in Cloudflare R2
   const r2Object = await verifyObjectExists(storage_key);
   const actualSize = r2Object.size || Number(size);
 
-  // 3. Check quota again with actual verified size
-  const user = await User.findById(req.user._id);
-  if (user.storage_used + actualSize > user.storage_limit) {
+  // 4. Check quota again with actual verified size, and count the file in the same step
+  if (!(await reserveStorage(req.user._id, actualSize))) {
     // Delete orphan file from R2 to prevent storage leakage
     await releaseStorageKeys([storage_key]);
     return next(new AppError("Storage quota exceeded. File upload was rejected.", 400));
   }
-
-  const targetFolderId = folder_id && folder_id !== "null" ? folder_id : null;
 
   // Resolve MIME type: prefer specific contentType from storage if set, otherwise client mime_type
   const resolvedMime =
@@ -186,7 +202,7 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
       ? r2Object.contentType
       : mime_type || "application/octet-stream";
 
-  // 4. Extract plaintext content for full-text search indexing (where practical)
+  // 5. Extract plaintext content for full-text search indexing (where practical)
   let extractedText = null;
   try {
     extractedText = await extractTextFromStorage(storage_key, resolvedMime, name.trim());
@@ -194,23 +210,25 @@ export const confirmUpload = asyncHandler(async (req, res, next) => {
     logger.warn(`Failed extracting text excerpt for ${name}: ${err.message}`);
   }
 
-  // 5. Save file metadata in MongoDB
-  const file = await File.create({
-    name: name.trim(),
-    original_name: name.trim(),
-    mime_type: resolvedMime,
-    size: actualSize,
-    storage_key,
-    checksum_sha256: checksum_sha256 || null,
-    folder_id: targetFolderId,
-    owner_id: req.user._id,
-    is_trashed: false,
-    extracted_text: extractedText,
-  });
-
-  // 6. Update user storage consumption
-  user.storage_used += actualSize;
-  await user.save();
+  // 6. Save file metadata in MongoDB
+  let file;
+  try {
+    file = await File.create({
+      name: name.trim(),
+      original_name: name.trim(),
+      mime_type: resolvedMime,
+      size: actualSize,
+      storage_key,
+      checksum_sha256: checksum_sha256 || null,
+      folder_id: targetFolderId,
+      owner_id: req.user._id,
+      is_trashed: false,
+      extracted_text: extractedText,
+    });
+  } catch (err) {
+    await cancelReservation(req.user._id, actualSize);
+    throw err;
+  }
 
   // 7. Log activity
   await logActivity({
