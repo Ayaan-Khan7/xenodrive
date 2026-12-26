@@ -8,7 +8,15 @@ import {
   verifyObjectExists,
   copyObjectInStorage,
 } from "../services/r2StorageService.js";
-import { releaseStorageKeys, recalculateStorageUsed } from "../services/storageUsageService.js";
+import {
+  isOwnStorageKey,
+  claimUpload,
+  releaseUploadClaim,
+  releaseStorageKeys,
+  recalculateStorageUsed,
+  reserveStorage,
+  cancelReservation,
+} from "../services/storageUsageService.js";
 import { AppError } from "../utils/appError.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { logActivity } from "../utils/activityLogger.js";
@@ -87,9 +95,8 @@ export const confirmVersionUpload = asyncHandler(async (req, res, next) => {
     return next(new AppError("File not found or in trash", 404));
   }
 
-  // 1. Verify key prefix
-  const expectedPrefix = `users/${req.user._id}/`;
-  if (!storage_key || !storage_key.startsWith(expectedPrefix)) {
+  // 1. Verify user ownership of storage key path
+  if (!isOwnStorageKey(storage_key, req.user._id)) {
     return next(new AppError("Invalid or unauthorized storage key.", 403));
   }
 
@@ -97,44 +104,51 @@ export const confirmVersionUpload = asyncHandler(async (req, res, next) => {
   const r2Object = await verifyObjectExists(storage_key);
   const actualSize = r2Object.size || Number(size);
 
-  // 3. Quota check
-  const user = await User.findById(req.user._id);
-  if (user.storage_used + actualSize > user.storage_limit) {
+  // 3. Each upload can become only one version, even if it is confirmed twice at the same time
+  if (!(await claimUpload(storage_key))) {
+    return next(new AppError("This upload has already been confirmed.", 409));
+  }
+
+  // 4. Check the quota and count the new version in the same step
+  if (!(await reserveStorage(req.user._id, actualSize))) {
     await releaseStorageKeys([storage_key]);
     return next(new AppError("Storage quota exceeded.", 400));
   }
 
-  // 4. Archive current active state into FileVersion collection
   const currentVersionNumber = file.version || 1;
-  const archived = await FileVersion.create({
-    file_id: file._id,
-    version_number: currentVersionNumber,
-    name: file.name,
-    storage_key: file.storage_key,
-    size: file.size,
-    mime_type: file.mime_type,
-    checksum_sha256: file.checksum_sha256,
-    uploaded_by: req.user._id,
-    change_summary: `Version ${currentVersionNumber}`,
-  });
+  let archived;
+  try {
+    // 5. Archive current active state into FileVersion collection
+    archived = await FileVersion.create({
+      file_id: file._id,
+      version_number: currentVersionNumber,
+      name: file.name,
+      storage_key: file.storage_key,
+      size: file.size,
+      mime_type: file.mime_type,
+      checksum_sha256: file.checksum_sha256,
+      uploaded_by: req.user._id,
+      change_summary: `Version ${currentVersionNumber}`,
+    });
 
-  // 5. Update File document with new version content
-  const resolvedMime =
-    r2Object.contentType && r2Object.contentType !== "application/octet-stream"
-      ? r2Object.contentType
-      : mime_type || file.mime_type;
+    // 6. Update File document with new version content
+    const resolvedMime =
+      r2Object.contentType && r2Object.contentType !== "application/octet-stream"
+        ? r2Object.contentType
+        : mime_type || file.mime_type;
 
-  file.version = currentVersionNumber + 1;
-  file.name = name ? name.trim() : file.name;
-  file.storage_key = storage_key;
-  file.size = actualSize;
-  file.mime_type = resolvedMime;
-  file.checksum_sha256 = checksum_sha256 || null;
-  await file.save();
-
-  // 6. Update user storage usage
-  user.storage_used += actualSize;
-  await user.save();
+    file.version = currentVersionNumber + 1;
+    file.name = name ? name.trim() : file.name;
+    file.storage_key = storage_key;
+    file.size = actualSize;
+    file.mime_type = resolvedMime;
+    file.checksum_sha256 = checksum_sha256 || null;
+    await file.save();
+  } catch (err) {
+    await cancelReservation(req.user._id, actualSize);
+    await releaseUploadClaim(storage_key);
+    throw err;
+  }
 
   await logActivity({
     userId: req.user._id,
@@ -232,42 +246,46 @@ export const restoreFileVersion = asyncHandler(async (req, res, next) => {
     return next(new AppError("Target version not found", 404));
   }
 
-  const user = await User.findById(req.user._id);
+  // 1. The restored copy takes up space, so it must fit in the quota
+  if (!(await reserveStorage(req.user._id, targetVersion.size))) {
+    return next(new AppError("Storage quota exceeded. Please upgrade or delete old files.", 400));
+  }
 
-  // 1. Archive current active version before restoration
   const currentVersionNumber = file.version || 1;
-  await FileVersion.create({
-    file_id: file._id,
-    version_number: currentVersionNumber,
-    name: file.name,
-    storage_key: file.storage_key,
-    size: file.size,
-    mime_type: file.mime_type,
-    checksum_sha256: file.checksum_sha256,
-    uploaded_by: req.user._id,
-    change_summary: `Archived before restoring version ${targetVersion.version_number}`,
-  });
-
-  // 2. Clone the restored version's object into a new independent storage key
-  // This ensures old versions can still be deleted safely without breaking active file
   const nextVersion = currentVersionNumber + 1;
-  const sanitized = sanitizeFileName(targetVersion.name);
-  const newActiveKey = `users/${req.user._id}/${Date.now()}-restored-v${nextVersion}-${crypto.randomUUID()}-${sanitized}`;
+  try {
+    // 2. Archive current active version before restoration
+    await FileVersion.create({
+      file_id: file._id,
+      version_number: currentVersionNumber,
+      name: file.name,
+      storage_key: file.storage_key,
+      size: file.size,
+      mime_type: file.mime_type,
+      checksum_sha256: file.checksum_sha256,
+      uploaded_by: req.user._id,
+      change_summary: `Archived before restoring version ${targetVersion.version_number}`,
+    });
 
-  await copyObjectInStorage(targetVersion.storage_key, newActiveKey);
+    // 3. Clone the restored version's object into a new independent storage key
+    // This ensures old versions can still be deleted safely without breaking active file
+    const sanitized = sanitizeFileName(targetVersion.name);
+    const newActiveKey = `users/${req.user._id}/${Date.now()}-restored-v${nextVersion}-${crypto.randomUUID()}-${sanitized}`;
 
-  // 3. Update active file
-  file.name = targetVersion.name;
-  file.storage_key = newActiveKey;
-  file.size = targetVersion.size;
-  file.mime_type = targetVersion.mime_type;
-  file.checksum_sha256 = targetVersion.checksum_sha256;
-  file.version = nextVersion;
-  await file.save();
+    await copyObjectInStorage(targetVersion.storage_key, newActiveKey);
 
-  // 4. Update user storage (add size of newly cloned active file)
-  user.storage_used += targetVersion.size;
-  await user.save();
+    // 4. Update active file
+    file.name = targetVersion.name;
+    file.storage_key = newActiveKey;
+    file.size = targetVersion.size;
+    file.mime_type = targetVersion.mime_type;
+    file.checksum_sha256 = targetVersion.checksum_sha256;
+    file.version = nextVersion;
+    await file.save();
+  } catch (err) {
+    await cancelReservation(req.user._id, targetVersion.size);
+    throw err;
+  }
 
   await logActivity({
     userId: req.user._id,

@@ -135,7 +135,7 @@ Before deploying, ensure you have active accounts on each provider. All services
 | `PORT` | `10000` | Render default port |
 | `MONGODB_URI` | `mongodb+srv://...` | Your Atlas connection string |
 | `CLIENT_URL` | `https://your-frontend.vercel.app` | Exact frontend URLs, updated after Vercel deploy (comma-separated). Other origins are blocked |
-| `JWT_SECRET` | `(64-char random hex string)` | Secure JWT signing key |
+| `JWT_SECRET` | `(64-char random hex string)` | Secure JWT signing key. The server does not start in production without a private value |
 | `JWT_EXPIRES_IN` | `7d` | Session duration |
 | `RESEND_API_KEY` | `(Your Resend API key)` | Sends password reset emails |
 | `EMAIL_FROM` | `XenoDrive <noreply@your-domain.com>` | Sender, on a domain verified in Resend |

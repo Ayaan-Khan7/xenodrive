@@ -109,7 +109,7 @@ Retrieve profile of currently authenticated user.
 ```
 
 ### `POST /api/auth/logout`
-Log out and clear session cookie.
+Log out: clears the session cookie and stops that token from working. Other devices stay logged in.
 - **Access:** Public / Private
 - **Response `200 OK`:** Clears `token` cookie.
 
@@ -119,7 +119,7 @@ Email a password reset link. The response is the same whether or not the account
 - **Request Body:** `{ "email": "jane@example.com" }`
 
 ### `POST /api/auth/reset-password/:token`
-Reset user password using token received via email.
+Reset user password using token received via email. Ends every session that was open before, and logs this one in.
 - **Access:** Public
 - **Request Body:** `{ "password": "NewSecurePassword123!" }`
 
@@ -241,6 +241,8 @@ Confirm completed direct upload, verify storage object, and create MongoDB file 
 }
 ```
 - **Response `201 Created`:** Returns created `file` document.
+- **Error `409 Conflict`:** This upload was already confirmed. Each upload can become one file or version.
+- **Error `404 Not Found`:** The object was not uploaded, or the target folder is not yours or is in the trash.
 
 ### `GET /api/files`
 List files with search, filtering, and sorting.
@@ -312,7 +314,7 @@ Soft-delete file to Trash.
 - **Access:** Private
 
 ### `POST /api/files/:id/restore`
-Restore file from Trash.
+Restore file from Trash. If its folder is in the trash or deleted, the file moves to the root (`folder_id: null`).
 - **Access:** Private
 
 ### `DELETE /api/files/:id/permanent`
@@ -352,7 +354,7 @@ Soft-delete folder and all nested descendants to Trash.
 - **Access:** Private
 
 ### `POST /api/folders/:id/restore`
-Restore folder and all descendants from Trash.
+Restore folder and all descendants from Trash. If its parent is in the trash or deleted, the folder moves to the root (`parent_id: null`).
 - **Access:** Private
 
 ### `DELETE /api/folders/:id/permanent`
@@ -441,7 +443,7 @@ Confirm new version upload, archiving the current file into `FileVersion` and up
 - **Access:** Private
 
 ### `POST /api/files/:id/versions/:versionId/restore`
-Restore an older version to become the current active file.
+Restore an older version to become the current active file. The copy counts towards the storage quota.
 - **Access:** Private
 
 ### `DELETE /api/files/:id/versions/:versionId`
