@@ -1,7 +1,29 @@
+import crypto from "crypto";
 import dotenv from "dotenv";
 
 // Load environment variables from .env file
 dotenv.config();
+
+// Values that can be read in this repository, so anyone could sign a login with them
+const PUBLIC_JWT_SECRETS = [
+  "xenodrive_dev_secret_key_change_in_prod",
+  "replace_with_a_secure_64_character_hex_secret_in_production",
+];
+
+const getJwtSecret = () => {
+  const secret = process.env.JWT_SECRET;
+  if (secret?.trim() && !PUBLIC_JWT_SECRETS.includes(secret.trim())) return secret;
+
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "JWT_SECRET is missing or still the example value, so anyone could forge a login. Generate one with: " +
+        `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
+    );
+  }
+
+  console.warn("JWT_SECRET is not set: using a random one, so logins end when the server restarts.");
+  return crypto.randomBytes(32).toString("hex");
+};
 
 export const env = {
   NODE_ENV: process.env.NODE_ENV || "development",
@@ -10,7 +32,7 @@ export const env = {
   CLIENT_URL: process.env.CLIENT_URL || "http://localhost:5173",
   RATE_LIMIT_WINDOW_MS: parseInt(process.env.RATE_LIMIT_WINDOW_MS, 10) || 15 * 60 * 1000,
   RATE_LIMIT_MAX: parseInt(process.env.RATE_LIMIT_MAX, 10) || 1000,
-  JWT_SECRET: process.env.JWT_SECRET || "xenodrive_dev_secret_key_change_in_prod",
+  JWT_SECRET: getJwtSecret(),
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN || "7d",
 
   // Transactional email (password resets) via Resend

@@ -1,4 +1,5 @@
 import assert from "assert/strict";
+import { spawnSync } from "child_process";
 import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
@@ -476,6 +477,27 @@ const run = async () => {
     assert.equal(await sessionStatus(legacy), 401);
     assert.equal(await sessionStatus(token), 200);
     assert.equal(await sessionStatus(await login("NewPassword456!")), 200);
+  });
+
+  await check("the server never signs logins with a secret from the repository", async () => {
+    const start = (NODE_ENV, JWT_SECRET) => {
+      const script = 'import("./config/env.js").then(({ env }) => console.log(env.JWT_SECRET))';
+      const child = spawnSync(process.execPath, ["-e", script], {
+        env: { ...process.env, NODE_ENV, JWT_SECRET },
+        encoding: "utf8",
+      });
+      return child.status === 0 ? child.stdout.trim() : "refused";
+    };
+    const publicSecrets = [
+      "",
+      "xenodrive_dev_secret_key_change_in_prod",
+      "replace_with_a_secure_64_character_hex_secret_in_production",
+    ];
+    for (const secret of publicSecrets) {
+      assert.equal(start("production", secret), "refused");
+      assert.match(start("development", secret), /^[0-9a-f]{64}$/);
+    }
+    assert.equal(start("production", "a-private-secret"), "a-private-secret");
   });
 
   await check("share password guessing is limited", async () => {
