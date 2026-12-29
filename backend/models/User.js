@@ -36,6 +36,11 @@ const userSchema = new mongoose.Schema(
       type: Number,
       default: 1073741824, // 1 GB in bytes
     },
+    // Raised by a password reset, which ends every session that was open before it
+    token_version: {
+      type: Number,
+      default: 0,
+    },
     resetPasswordToken: {
       type: String,
       select: false,
@@ -54,6 +59,7 @@ const userSchema = new mongoose.Schema(
         delete ret._id;
         delete ret.__v;
         delete ret.password;
+        delete ret.token_version;
         delete ret.resetPasswordToken;
         delete ret.resetPasswordExpire;
         return ret;

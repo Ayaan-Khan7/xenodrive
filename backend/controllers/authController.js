@@ -1,7 +1,8 @@
 import crypto from "crypto";
 import User from "../models/User.js";
 import { sendPasswordResetEmail } from "../services/emailService.js";
-import { sendTokenResponse } from "../utils/jwt.js";
+import { revokeToken } from "../services/sessionService.js";
+import { getTokenFromRequest, sendTokenResponse } from "../utils/jwt.js";
 import { AppError } from "../utils/appError.js";
 import { ApiResponse } from "../utils/apiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
@@ -74,7 +75,7 @@ export const getMe = asyncHandler(async (req, res) => {
 });
 
 /**
- * @desc    Logout user & clear cookie
+ * @desc    Logout user: clear cookie & stop this session's token from working
  * @route   POST /api/auth/logout
  * @access  Public / Private
  */
@@ -85,6 +86,10 @@ export const logout = asyncHandler(async (req, res) => {
     secure: env.isProduction,
     sameSite: env.isProduction ? "none" : "lax",
   });
+
+  // Clearing the cookie only affects this browser. A copy of the token must stop working too.
+  const token = getTokenFromRequest(req);
+  if (token) await revokeToken(token);
 
   return ApiResponse.success(res, { message: "Logged out successfully" }, "Logged out successfully");
 });
@@ -146,8 +151,9 @@ export const resetPassword = asyncHandler(async (req, res, next) => {
     return next(new AppError("Password reset token is invalid or has expired.", 400));
   }
 
-  // Set new password
+  // Set new password, and end every session that was open before
   user.password = password;
+  user.token_version = (user.token_version || 0) + 1;
   user.resetPasswordToken = undefined;
   user.resetPasswordExpire = undefined;
   await user.save();

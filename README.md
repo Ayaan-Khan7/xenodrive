@@ -194,7 +194,8 @@ cd xenodrive
 ```bash
 cd backend
 cp .env.example .env
-# Edit .env with your MongoDB URI and S3 storage keys
+# Edit .env with your MongoDB URI, S3 storage keys and a JWT_SECRET. Generate the secret with:
+# node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 npm install
 npm run dev
 # Backend starts on http://localhost:5000
@@ -228,7 +229,7 @@ npm test
 - `test-dashboard.js`: Ingestion trend calculation, largest files sorting, category distribution.
 - `test-sharing-versions.js`: Public links, password protection, expiration, revocation, multi-versioning.
 - `test-advanced-features.js`: SHA-256 deduplication, duplicate scanner API, plaintext content search.
-- `test-security-regressions.js`: Origin checks, signed local storage URLs, share link limits, search, and shared-object deletion.
+- `test-security-regressions.js`: Origin checks, signed local storage URLs, share link limits, search, shared-object deletion, parallel uploads and quota, sessions after logout and password reset, and restoring from trash.
 - `test-comprehensive-qa.js`: 40-point full security, storage quota enforcement, and boundary tests.
 
 ---

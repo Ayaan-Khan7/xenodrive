@@ -241,7 +241,19 @@ const runComprehensiveQA = async () => {
     if (logoutRes.statusCode !== 200 || !isCleared) {
       throw new Error(`Logout failed to return 200 or clear cookie`);
     }
-    recordPass("Authentication", "Logout", "Status 200 + Session cookie cleared");
+    const afterLogout = await makeRequest("/api/auth/me", "GET", null, authHeadersA);
+    if (afterLogout.statusCode !== 401) {
+      throw new Error(`Expected 401 for a logged out token, got ${afterLogout.statusCode}`);
+    }
+
+    // Log in again: the remaining tests need a session
+    const reLogin = await makeRequest("/api/auth/login", "POST", {
+      email: userAEmail,
+      password: userPassword,
+    });
+    tokenA = reLogin.body.token;
+    authHeadersA = { Authorization: `Bearer ${tokenA}` };
+    recordPass("Authentication", "Logout", "Status 200 + Session cookie cleared + Token rejected");
   } catch (err) {
     recordFail("Authentication", "Logout", err);
   }

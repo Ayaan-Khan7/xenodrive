@@ -1,14 +1,18 @@
+import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { env } from "../config/env.js";
 
 /**
  * Generate a signed JWT token for a user
- * @param {string} userId
+ * @param {Object} user - User document
  * @returns {string}
  */
-export const generateToken = (userId) => {
-  return jwt.sign({ id: userId }, env.JWT_SECRET, {
+export const generateToken = (user) => {
+  // v: must match the user's token_version, which changes when the password is reset
+  const payload = { id: user._id || user.id, v: user.token_version || 0 };
+  return jwt.sign(payload, env.JWT_SECRET, {
     expiresIn: env.JWT_EXPIRES_IN,
+    jwtid: crypto.randomUUID(), // Two logins in the same second must not get the same token
   });
 };
 
@@ -22,6 +26,24 @@ export const verifyToken = (token) => {
 };
 
 /**
+ * Read the login token from a request: HTTP-only cookie first, Bearer header as fallback
+ * @param {import('express').Request} req
+ * @returns {string|null}
+ */
+export const getTokenFromRequest = (req) => {
+  let token = null;
+  if (req.cookies && req.cookies.token) {
+    token = req.cookies.token;
+  } else if (
+    req.headers.authorization &&
+    req.headers.authorization.startsWith("Bearer ")
+  ) {
+    token = req.headers.authorization.split(" ")[1];
+  }
+  return token && token !== "none" ? token : null;
+};
+
+/**
  * Send JWT token in an HTTP-only cookie and JSON response
  * @param {Object} user - User document
  * @param {number} statusCode - HTTP status code
@@ -29,7 +51,7 @@ export const verifyToken = (token) => {
  * @param {string} [message="Success"] - Optional success message
  */
 export const sendTokenResponse = (user, statusCode, res, message = "Success") => {
-  const token = generateToken(user._id || user.id);
+  const token = generateToken(user);
 
   // Cookie expiration (7 days by default)
   const cookieExpiresDays = 7;

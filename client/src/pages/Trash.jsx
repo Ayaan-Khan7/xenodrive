@@ -52,8 +52,8 @@ const Trash = () => {
         ? `/api/folders/${item.id}/restore`
         : `/api/files/${item.id}/restore`;
     try {
-      await api.post(endpoint);
-      toast.success("Restored successfully");
+      const { data } = await api.post(endpoint);
+      toast.success(data?.message || "Restored successfully");
       await fetchTrash();
     } catch {
       toast.error("Restore failed");
